@@ -1,6 +1,6 @@
 {
   "name": "regulateur",
-  "version": "0.13.1",
+  "version": "0.13.2",
   "description": "Plafond d'agents en parallèle, pause, file d'attente des agents refusés, relance des échoués, modèle par type d'agent, et rappel permanent de la politique. Politique et file partagées avec Codex et le Cockpit.",
   "author": {
     "name": "Nasro-B"

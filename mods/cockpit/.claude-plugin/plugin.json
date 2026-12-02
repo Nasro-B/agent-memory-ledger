@@ -1,6 +1,6 @@
 {
   "name": "cockpit",
-  "version": "0.13.1",
+  "version": "0.13.2",
   "description": "Bande et panneau d'état du travail : liste de travail, sous-agents, git des dépôts suivis, plans, quota, et les réglages du Cockpit. Le panneau lance les commandes du Cockpit (modèles des agents, dépôts suivis, pause).",
   "author": {
     "name": "Nasro-B"

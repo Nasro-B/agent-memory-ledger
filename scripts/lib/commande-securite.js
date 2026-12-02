@@ -69,6 +69,8 @@ function creerSuiviHeredoc() {
 
 // Mots de la ligne, avec leur position : { start, end, value, separator }. Les séparateurs (| ; & ( ) { } et
 // sauts de ligne) sont des mots à part. `commentaires` : un « # » en début de mot ignore la fin de la ligne.
+// `corps` : un tableau, rempli des intervalles [début, fin[ du texte sauté (here-strings et here-documents), pour
+// qui doit les écarter d'une autre lecture de la même commande.
 function lireMots(source, options = {}) {
   const commentaires = options.commentaires !== false;
   const tokens = [];
@@ -100,6 +102,7 @@ function lireMots(source, options = {}) {
         const finLigne = source.indexOf('\n', fin + 3);
         const ligne = source.slice(source.lastIndexOf('\n', i - 1) + 1, i) + ' ' + source.slice(fin + 3, finLigne < 0 ? source.length : finLigne);
         if (!RE_INTERPRETE.test(ligne)) { // ancre-mutation:here-string
+          if (options.corps) options.corps.push([i, fin + 3]);
           if (start < 0) start = i;
           i = fin + 2;
           continue;
@@ -118,6 +121,7 @@ function lireMots(source, options = {}) {
       tokens.push({ start: i, end: i + 1, value: char, separator: true });
       if (char === '\n' && heredoc.enAttente()) {
         const fin = heredoc.fin(source, i);
+        if (fin >= 0 && options.corps) options.corps.push([i + 1, fin]);
         if (fin >= 0) i = fin - 1; // ancre-mutation:heredoc-saute
       }
     } else if (/\s/.test(char)) flush(i);

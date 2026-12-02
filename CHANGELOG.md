@@ -2,6 +2,20 @@
 
 Ce que chaque version apporte, et ce qu'il faut refaire, ou non, en la prenant. La version est celle du manifeste du plugin (`.claude-plugin/plugin.json`), la même que dans l'entrée de marketplace et dans `package.json`.
 
+## 0.13.2
+
+Le rappel avant commit est vérifié dans le dossier où le commit a réellement lieu. Constat d'origine, sur l'installation dont ce code est issu : un commit qui portait des migrations a été accepté sans confirmation, parce que la garde lisait l'index d'un autre dossier que celui où la commande se plaçait (`Set-Location` puis `git commit`), et un ajout à l'index placé dans la même commande que le commit échappait à la lecture (le rappel lit l'index avant l'ajout).
+
+- **Le dossier réel du commit.** La commande est suivie segment par segment : `cd`, `chdir`, `sl`, `Set-Location`, `pushd` et `popd` (avec leurs options), `Push-Location` et `Pop-Location`, les sous-shells entre parenthèses, les variables affectées à un chemin écrit (`$d = '...'` ou `d=...`), les `git -C` cumulés, un commit après un tube ou dans un bloc. Le rappel est évalué dans CHAQUE dossier où un commit de la commande peut avoir lieu ; la première résolution (celle que lisent le journal des commits et la liste de travail) est inchangée.
+- **Dossier illisible : refus.** Quand le dossier d'un commit ne peut pas être lu (variable calculée, expression, changement de dossier inconnu), la garde refuse et dit comment l'écrire : `git -C "<chemin du dépôt>" commit ...`.
+- **Ajout et commit dans la même commande : refus.** `git add ... && git commit`, `git rm`, `git mv`, `git commit -a`, `-i`, `-o`, `-p`, `--all`, `--include`, `--only`, `--patch`, `--interactive`, `--pathspec-from-file` ou un chemin écrit après `commit`. Réglage `checklist.refuserAjoutEtCommit` dans `gardes.json` (vrai par défaut) ; la règle ne vaut que si la garde de rappel est active.
+- **Le corps d'un message n'est pas une commande.** Le corps des here-strings PowerShell et des here-documents (un message de commit multi-ligne) est écarté de cette lecture : un message qui cite `git add` ou `cd` n'est ni un ajout ni un changement de dossier. Il reste lu quand la ligne qui l'annonce nomme un interpréteur (il est alors exécuté). `lireMots` accepte pour cela une option `corps`.
+- **Trace des refus.** Les deux nouveaux refus ont leur identifiant dans la trace d'un refus adressé à un sous-agent : `commit-dossier-illisible` et `commit-ajout-et-commit`.
+
+Banc ajouté : `gardes-commit-cible` (vrais dépôts git temporaires, la vraie garde, ses mutations dans le banc).
+
+**Mise à jour : un changement de comportement par défaut.** Tant que la garde est active, une commande qui ajoute à l'index et commite dans la même ligne est refusée, et la garde dit de lancer `git add` dans une commande, puis `git commit` dans la suivante. Pour retrouver l'ancien comportement : `{ "checklist": { "refuserAjoutEtCommit": false } }` dans `gardes.json`. Rien d'autre à refaire : la garde est relue à chaque appel.
+
 ## 0.13.1
 
 Corrige des défauts de la liste de travail, de la mémoire, du Cockpit, de la Nuit et du travail des sous-agents, observés ou reproduits sur l'installation dont ce code est issu.

@@ -15,7 +15,11 @@
 //   - contournement des hooks de git (option de saut des vérifications) ;
 //   - suppression ou renommage d'une branche protégée (motifs de gardes.json, aucun par défaut) ;
 //   - un commit dont le diff préparé touche une catégorie du rappel avant commit sans confirmation pour ce diff
-//     exact (voir ../lib/checklist-commit.js) ;
+//     exact (voir ../lib/checklist-commit.js), dans CHAQUE dossier où un commit de la commande peut avoir lieu
+//     (cd, Set-Location, Push-Location, git -C, variables, sous-shells : voir ../lib/commande-git.js) ;
+//   - un commit dont le dossier ne peut pas être lu (variable calculée, expression), ou qui suit un ajout à l'index
+//     dans la même commande (git add puis git commit, git commit -a, git commit <chemin>) : le rappel lit l'index avant
+//     l'ajout (réglage checklist.refuserAjoutEtCommit, vrai par défaut) ;
 //   - wrangler deploy sans --keep-vars (règle d'outil, désactivable).
 // DEMANDE CONFIRMATION (poussée, déploiement de production, commandes ajoutées dans gardes.json) :
 //   - Claude Code : « ask », l'utilisateur tranche ;
@@ -56,6 +60,8 @@ const REGLES = [
   [/^Suppression r[ée]cursive Windows/i, 'suppression-recursive-windows'],
   [/^git reset/i, 'git-reset-hard'],
   [/^Option de saut des v[ée]rifications de git/i, 'saute-les-verifications-git'],
+  [/^COMMIT REFUSE - dossier du commit illisible/i, 'commit-dossier-illisible'],
+  [/^COMMIT REFUSE - ajout et commit dans la m[êe]me commande/i, 'commit-ajout-et-commit'],
   [/^COMMIT REFUSE/i, 'checklist-infra-avant-commit'],
   [/^Rappel avant commit NON V[ÉE]RIFI[ÉE]/i, 'checklist-non-verifiee'],
 ];
@@ -247,8 +253,12 @@ function analyser(entree, options) {
       const dossier = typeof ti.workdir === 'string' && ti.workdir ? ti.workdir : (input.cwd || process.cwd());
       const cible = resolveCommitTarget(cs.sansExtension(original), dossier);
       if (cible.isCommit) {
-        const message = checklist.evaluer(cible.gitCwd, cfg.checklist.categories);
-        if (message) blocs.push(message);
+        // Chaque dossier où un commit de la commande peut avoir lieu est vérifié ; un dossier illisible (variable
+        // calculée, expression) fait refuser, avec la façon de l'écrire.
+        if (cible.illisible) blocs.push('COMMIT REFUSE - dossier du commit illisible (variable calculée, expression ou changement de dossier inconnu) : le rappel avant commit ne peut pas être vérifié. Écris le chemin en toutes lettres : git -C "<chemin du dépôt>" commit ...'); // ancre-mutation:refus-dossier-illisible
+        if (cible.ajoutEtCommit && cfg.checklist.refuserAjoutEtCommit) blocs.push('COMMIT REFUSE - ajout et commit dans la même commande : le rappel avant commit lit l\'index avant l\'ajout. Lance git add dans une commande, puis git commit (sans -a ni chemins) dans la suivante.'); // ancre-mutation:refus-ajout-et-commit
+        const messages = new Set((cible.cibles || [cible.gitCwd]).map(d => checklist.evaluer(d, cfg.checklist.categories)).filter(Boolean)); // ancre-mutation:garde-sur-chaque-cible
+        blocs.push(...messages);
       }
     } catch (e) { blocs.push('Rappel avant commit NON VÉRIFIÉ : ' + e.message + '. Commit refusé : corrige la cause puis relance.'); } // ancre-mutation:checklist-panne
   }

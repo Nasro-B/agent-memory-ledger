@@ -1,6 +1,6 @@
 {
   "name": "garde-quota",
-  "version": "0.13.1",
+  "version": "0.13.2",
   "description": "Les fenêtres de quota que le moteur rapporte, sous le prompt ; alertes à 80 % puis 90 % (avec un son), blocage des nouveaux agents et consigne de relais au seuil critique. Mesure partagée avec Codex et le Cockpit.",
   "author": {
     "name": "Nasro-B"

@@ -15,6 +15,7 @@
 //     },
 //     "checklist": {
 //       "actif": true,
+//       "refuserAjoutEtCommit": true,
 //       "categories": [
 //         { "nom": "migrations", "actif": false },
 //         { "nom": "secrets", "fichiers": "(^|/)secrets/", "contenu": "SECRET_[A-Z_]+", "libelle": "secrets", "question": "secret(s) créé(s) dans le coffre ?" }
@@ -203,7 +204,11 @@ function compilerCategorie(c, defaut, avert) {
 function sectionChecklist(src, avert) {
   const s = estObjet(src) ? src : {};
   if (src !== undefined && !estObjet(src)) avert.push('checklist : un objet était attendu, les valeurs par défaut sont gardées');
-  const sortie = { actif: booleen(s.actif, true, 'checklist.actif', avert), categories: [] };
+  const sortie = {
+    actif: booleen(s.actif, true, 'checklist.actif', avert),
+    refuserAjoutEtCommit: booleen(s.refuserAjoutEtCommit, true, 'checklist.refuserAjoutEtCommit', avert), // ancre-mutation:ajout-et-commit-reglage
+    categories: [],
+  };
   const parNom = new Map();
   for (const d of CATEGORIES_DEFAUT) parNom.set(d.nom, compilerCategorie(d, null, []));
   const liste = s.categories;

@@ -278,7 +278,7 @@ Trois gardes protègent la machine et le dépôt de l'utilisateur, par oppositio
 | Garde | Ce qu'elle fait |
 | --- | --- |
 | Sécurité des commandes | refuse les commandes destructrices (suppression récursive forcée, `git reset --hard`, `git clean -f`, poussée forcée, saut des vérifications de git, suppression d'une branche protégée) ; demande confirmation pour `git push` et pour un déploiement de production |
-| Rappel avant commit | refuse un commit dont le diff préparé touche une migration, une fonction déployée à part, une variable d'environnement ou une tâche planifiée, tant que l'agent n'a pas confirmé l'action réelle pour ce diff exact |
+| Rappel avant commit | refuse un commit dont le diff préparé touche une migration, une fonction déployée à part, une variable d'environnement ou une tâche planifiée, tant que l'agent n'a pas confirmé l'action réelle pour ce diff exact, dans le dossier où le commit a réellement lieu (un ajout à l'index dans la même commande est refusé) |
 | Caractères invisibles | refuse toute écriture dont le texte contient un caractère invisible ou un « filigrane » typographique, et relit la réponse de l'agent en fin de tour |
 
 Pour en éteindre une, créez `gardes.json` dans la maison (`~/.agent-memory-ledger`, ou `AGENT_MEMORY_LEDGER_HOME`) :
@@ -313,7 +313,7 @@ Les réglages sont communs : une valeur posée par la ligne de commande est appl
 
 Ce dépôt dit ce qui a été mesuré, et ce qui ne l'a pas été. Le détail est dans [docs/PREUVES.md](docs/PREUVES.md) : la table des bancs, ce qui a été observé en session réelle (y compris ce qui s'est mal passé) et ce qui n'a pas encore été observé.
 
-- **Par bancs** (à la 0.13.1) : 1 740 tests dans `npm test` et 484 pour les six modules d'interface (`npm run test:mods`), sans modèle, sur des événements simulés. Des preuves par mutation les accompagnent : on casse volontairement une protection dans une copie du code, et le banc doit rougir. 3 230 mutations pour le Cockpit (`npm run test:mutations`), 1 093 pour les modules d'interface (`npm run test:mutations-mods`), et celles de la mémoire, de la liste de travail et des gardes, jouées par leurs bancs.
+- **Par bancs** (à la 0.13.2) : 1 763 tests dans `npm test` et 484 pour les six modules d'interface (`npm run test:mods`), sans modèle, sur des événements simulés. Des preuves par mutation les accompagnent : on casse volontairement une protection dans une copie du code, et le banc doit rougir. 3 230 mutations pour le Cockpit (`npm run test:mutations`), 1 093 pour les modules d'interface (`npm run test:mutations-mods`), et celles de la mémoire, de la liste de travail et des gardes, jouées par leurs bancs.
 - **En conditions réelles** : la mémoire et la liste de travail, observées avec Claude Code et Codex sur l'installation dont ce code est issu.
 - **Pas encore observé en conditions réelles** : les trois gardes, les hooks de Codex du Cockpit et les six modules d'interface chargés depuis ce dépôt ; macOS et Linux.
 

@@ -17,6 +17,7 @@ Hook avant un outil de shell. Toutes les règles trouvées dans une commande son
 | Refuse | l'option de saut des vérifications de git (`--no-verify`), qui contourne les hooks, dont le rappel avant commit |
 | Refuse | suppression ou renommage d'une branche protégée (motifs de `gardes.json`, aucun par défaut), en local et sur le dépôt distant |
 | Refuse | `git commit` dont le diff préparé touche une catégorie du rappel avant commit sans confirmation pour ce diff exact (voir « Rappel avant commit » plus bas) |
+| Refuse | un commit dont le dossier ne peut pas être lu (variable calculée, expression), ou qui suit un ajout à l'index dans la même commande (réglage `checklist.refuserAjoutEtCommit`, vrai par défaut) |
 | Refuse | `wrangler deploy` sans `--keep-vars` (règle d'outil, désactivable : `wrangler-keep-vars`) |
 | Demande confirmation | `git push` (nom `poussee`) et `vercel --prod` (nom `deploiement-production`), plus les commandes que `gardes.json` ajoute |
 | Signale | `vercel env add` sans `printf` : une valeur collée peut porter des sauts de ligne invisibles (règle d'outil, désactivable : `vercel-env-sans-printf`) |
@@ -47,6 +48,8 @@ node "<plugin>/scripts/gardes/checklist-confirmer.js" --cwd="<dépôt>" --migrat
 ```
 
 La confirmation est liée à l'empreinte du diff préparé (liste des fichiers et texte du diff) : toute modification de l'index, un fichier ajouté, retiré ou modifié, la rend caduque. Elle est écrite dans le dossier git du dépôt (`agent-memory-ledger-checklist.json`, dans `.git/worktrees/<nom>/` pour un worktree, qui a donc sa propre confirmation), jamais dans l'arbre de travail. **Lancez la confirmation seule, puis le commit dans une commande séparée.** `git commit --amend` n'est pas contrôlé (l'index est déjà figé).
+
+**Dans quel dépôt, et à quel moment.** La garde de commandes suit la commande pour savoir où le commit aura lieu (`scripts/lib/commande-git.js`) : `cd`, `Set-Location`, `Push-Location` et leurs retours, sous-shells, variables affectées à un chemin écrit, `git -C` cumulés, commit après un tube ou dans un bloc. Le rappel est évalué dans chacun de ces dossiers. Deux formes sont refusées parce que le rappel ne pourrait pas les lire : un dossier illisible (variable calculée, expression : écrire `git -C "<chemin>" commit ...`), et un ajout à l'index dans la même commande que le commit (`git add ... && git commit`, `commit -a`, `commit <chemin>`) : lancer `git add` dans une commande, puis `git commit` dans la suivante. Ce second refus se règle : `"checklist": { "refuserAjoutEtCommit": false }` dans `gardes.json`. Le corps d'un message multi-ligne (here-string, here-document) n'est pas lu comme des commandes.
 
 **Hook git natif.** Les hooks d'agents peuvent laisser passer une commande (délai dépassé, outil non couvert, autre shell) ; sur l'installation d'origine, en mode automatique, un commit non confirmé est même passé malgré le refus du hook d'un agent (constat unique, jamais rejoué ici). Seul un hook git bloque réellement le commit, quel que soit l'outil, y compris un `git commit` tapé à la main. Dans le dépôt à protéger :
 

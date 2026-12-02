@@ -507,7 +507,7 @@ function copie(nom, fichierRel, ancre, remplacement) {
   const src = path.join(path.dirname(HOOK), '..');
   const dest = path.join(RUN, nom, 'scripts');
   for (const d of ['claude', 'lib']) fs.mkdirSync(path.join(dest, d), { recursive: true });
-  for (const f of ['claude/context-ledger.js', 'lib/context-ledger-core.js', 'lib/config.js', 'lib/commande-git.js', 'lib/verrou-sur.js']) {
+  for (const f of ['claude/context-ledger.js', 'lib/context-ledger-core.js', 'lib/config.js', 'lib/commande-git.js', 'lib/commande-securite.js', 'lib/verrou-sur.js']) {
     fs.copyFileSync(path.join(src, f), path.join(dest, f));
   }
   if (ancre) {

@@ -1,6 +1,6 @@
 {
   "name": "nuit",
-  "version": "0.13.1",
+  "version": "0.13.2",
   "description": "Quand l'utilisateur est absent ou dit /nuit : ses questions bloquantes vont en boîte au lieu d'attendre, les arrêts de garde deviennent des refus avec alternative, le travail continue sur les lignes ouvertes de la liste de travail, et un récap avec boutons l'attend au réveil. État et boîte partagés avec Codex et le Cockpit.",
   "author": {
     "name": "Nasro-B"

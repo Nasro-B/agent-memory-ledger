@@ -115,6 +115,9 @@ Pour Claude Code, le skill `liste-de-travail` du plugin porte déjà ces règles
   applicable, ou déjà prouvé plus tôt ; `non` : pas fait, il ne débloque rien. Toute modification de l'index
   (fichier ajouté, retiré, modifié) rend la confirmation caduque : confirme de nouveau. Écris le message du
   commit dans un fichier (`git commit -F`) quand il cite une commande que la garde de sécurité refuserait.
+  Lance `git add` dans une commande, puis `git commit` (sans `-a` ni chemins) dans la suivante : un ajout et un
+  commit dans la même commande sont refusés. Écris le dossier du commit en toutes lettres (`git -C "<dépôt>" commit`) :
+  un dossier calculé (variable, expression) est refusé comme illisible.
 - Caractères invisibles : n'écris jamais d'espace insécable, de caractère de largeur nulle ni de marque de
   direction. Utilise l'espace normale. Si un tel caractère doit figurer dans un test ou une expression régulière,
   écris-le par son échappement de code, jamais en clair. Si ta réponse est refusée en fin de tour pour cette
