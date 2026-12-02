@@ -703,9 +703,23 @@ function ajouterResultat(total, r) {
   for (const p of r.preuves) if (!total.preuves.includes(p)) total.preuves.push(p);
 }
 
+// Message que l'agent principal envoie à un sous-agent (demande d'aide d'un sous-agent) : ses questions et blocages d'avant sont
+// répondus. Outils de messagerie relevés dans des rollouts Codex : send_message { target: "/root/<tâche>", message } ;
+// followup_task et send_input sont acceptés de la même façon. NON VÉRIFIÉ en réel : le nom exact (tool_name) et le champ de la
+// cible dans l'événement PostToolUse que Codex envoie à ses hooks pour ces outils (seuls les rollouts ont été lus).
+function destinataireMessage(input) {
+  if (!/(?:^|[^a-z])(?:send_message|followup_task|send_input)$/i.test(String(input.tool_name || ''))) return null;
+  let ti = input.tool_input;
+  if (typeof ti === 'string') { try { ti = JSON.parse(ti); } catch (_) { ti = null; } }
+  const cible = ti && typeof ti === 'object' ? (ti.target || ti.to || ti.agent_id || ti.id) : null;
+  return typeof cible === 'string' && cible.trim() ? cible.trim() : null;
+}
+
 function surPostToolUse(input) {
   try { reprendreEnAttente(); } catch (_) { /* rien */ }
   try { rattraperFins(input); } catch (_) { /* rappelé en fin de tour */ }
+  const destinataire = destinataireMessage(input);
+  if (destinataire) { try { core.repondreTache({ agent: AGENT, sessionId: input.session_id, cible: destinataire }); } catch (_) { /* rappelé au prochain événement */ } } // ancre-mutation:reponse-detectee-codex
   const total = vide();
   try { ajouterResultat(total, reconcilier()); } catch (_) { /* rien */ }
   try { ajouterResultat(total, preuvesCommit(input)); } catch (_) { /* rien */ }

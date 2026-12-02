@@ -1663,3 +1663,62 @@ describe('boîte pleine : l entrée qui laisse sa place est rendue', () => {
     assert.deepEqual([deja.deja, Object.hasOwn(deja, 'evincee')], [true, false]);
   });
 });
+
+describe('refus d un sous-agent pendant la nuit', () => {
+  const CONSIGNE = 'CONSIGNE SOUS-AGENT : ne contourne pas ce refus ; continue ta mission et dis ce refus dans ton rapport.';
+  const REPLI = 'Continue ta mission et dis ce refus dans ton rapport.';
+  const refusDe = (raison, consigne = CONSIGNE) => ({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `${raison} | ${consigne}` } });
+  const SUPPRESSION = 'Ne supprime pas en récursif depuis le shell : laisse le dossier en place.';
+  const CHECKLIST = "Fais réellement l'action de la checklist (migration appliquée, variable posée, fonction déployée, cron actif), confirme-la avec checklist-confirmer.js, puis relance le même commit ; sans action possible, ne committe pas.";
+  const GENERALE = "Cherche une autre voie qui respecte la règle ; s'il n'y en a pas, laisse cette étape.";
+  const PUSH = "Aucun push ni déploiement sans l'ordre explicite de l'utilisateur : garde le travail en local et continue sans pousser.";
+  const HORS_MISSION = /ligne ouverte|fichier contexte|réveil/;
+
+  test('la consigne de la garde est mise à part du motif, entière, même quand le motif est coupé', () => {
+    assert.deepEqual(N.analyserSortieGarde(refusDe('DANGER: x')), { genre: 'bloc', raison: 'DANGER: x', consigne: CONSIGNE });
+    const longue = `CONSIGNE SOUS-AGENT : ${'c'.repeat(700)} fin.`;
+    const r = N.analyserSortieGarde(refusDe(`DANGER: ${'r'.repeat(700)}`, longue));
+    assert.equal(r.consigne, longue);
+    assert.equal(r.raison.length, 600);
+    assert.ok(!r.raison.includes('CONSIGNE'));
+  });
+
+  test('la consigne est bornée, et une raison réduite à la consigne garde un motif', () => {
+    assert.equal(N.analyserSortieGarde(refusDe('x', `CONSIGNE SOUS-AGENT : ${'c'.repeat(1500)}`)).consigne.length, 900);
+    assert.deepEqual(N.analyserSortieGarde(refusDe('')), { genre: 'bloc', raison: 'refus du garde de sécurité', consigne: CONSIGNE });
+  });
+
+  test('blocage d un sous-agent : motif, voie de sous-agent, consigne de la garde, sans ordre de passer à autre chose', () => {
+    assert.equal(N.texteRefusGarde({ genre: 'bloc', raison: 'Suppression récursive forcée détectée', sousAgent: true, consigne: CONSIGNE }),
+      `NUIT : le garde de sécurité refuse cette commande (Suppression récursive forcée détectée). ${SUPPRESSION} ${CONSIGNE}`);
+    assert.equal(N.texteRefusGarde({ genre: 'bloc', raison: 'rien de connu', sousAgent: true }),
+      `NUIT : le garde de sécurité refuse cette commande (rien de connu). ${GENERALE} ${REPLI}`);
+  });
+
+  test('demande d accord d un sous-agent : la boîte est dite, la suite va dans son rapport', () => {
+    assert.equal(N.texteRefusGarde({ genre: 'ask', raison: 'git push détecté', id: 3, sousAgent: true }),
+      `NUIT : cette commande demande l'accord de l'utilisateur (git push détecté). Il est absent : elle n'est pas lancée. ${PUSH} La demande est notée en boîte (n° 3) : il l'autorisera ou la refusera à son réveil. ${REPLI}`);
+    const nonNotee = N.texteRefusGarde({ genre: 'ask', raison: 'git push détecté', cause: 'verrou', sousAgent: true });
+    assert.ok(nonNotee.includes("La demande n'a PAS pu être notée en boîte"), nonNotee);
+    assert.ok(nonNotee.endsWith(`: dis-le dans ton rapport. ${REPLI}`), nonNotee);
+    assert.ok(!nonNotee.includes('fichier contexte'), nonNotee);
+  });
+
+  test('aucune voie donnée à un sous-agent ne l envoie vers la liste, une autre ligne ou le réveil', () => {
+    for (const raison of ['Suppression récursive forcée détectée', 'COMMIT REFUSE : rappel avant commit', 'saut des vérifications de git', 'Poussée forcée détectée', 'git reset --hard détecté', "Suppression ou renommage d'une branche protégée détecté", 'wrangler deploy sans --keep-vars', 'git push détecté', 'rien de connu', '', undefined]) {
+      assert.doesNotMatch(N.alternativePourGarde(raison, true), HORS_MISSION, String(raison));
+    }
+    assert.equal(N.alternativePourGarde('COMMIT REFUSE : rappel avant commit', true), CHECKLIST);
+    assert.equal(N.alternativePourGarde('git clean avec -f détecté', true), SUPPRESSION);
+  });
+
+  test('seul true désigne un sous-agent : sinon le texte de l agent principal ne change pas', () => {
+    for (const sousAgent of [undefined, false, 1, 'oui', {}]) {
+      const t = N.texteRefusGarde({ genre: 'bloc', raison: 'x', sousAgent, consigne: CONSIGNE });
+      assert.ok(t.includes("L'utilisateur est absent : ne t'arrête pas, change de voie."), String(sousAgent));
+      assert.ok(!t.includes('CONSIGNE'), String(sousAgent));
+      assert.match(N.alternativePourGarde('Suppression récursive forcée détectée', sousAgent), /passe à une autre ligne ouverte/, String(sousAgent));
+      assert.match(N.alternativePourGarde('rien de connu', sousAgent), /passe à une autre ligne ouverte/, String(sousAgent));
+    }
+  });
+});

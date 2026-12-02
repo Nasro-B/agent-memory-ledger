@@ -45,7 +45,8 @@ Pour Claude Code, le skill `liste-de-travail` du plugin porte déjà ces règles
 - Jamais de modification à la main du dossier `contexte`. Une ligne n'est abandonnée que sur citation exacte
   d'un message de l'utilisateur écrit APRÈS la création de la ligne (commande `abandon`).
 - Sous-agents : chaque sous-agent lancé reçoit une ligne `[agent]`, marquée « TERMINÉ, résultat à traiter » à
-  sa fin. Sa fin est annoncée au prochain outil, puis rappelée toutes les 20 minutes pendant un tour long :
+  sa fin (Claude Code : un sous-agent qui attend son propre travail de fond reste « en cours », un arrêt sans
+  rapport est dit « ARRÊTÉ SANS RAPPORT »). Sa fin est annoncée au prochain outil, puis rappelée toutes les 20 minutes pendant un tour long :
   ne pas attendre la fin du tour. Lire le résultat, le vérifier, l'intégrer, puis citer `[ctx C-NNNN]`. Sinon,
   dire à l'utilisateur lequel reste et pourquoi. Un sous-agent que tu relances après la clôture de sa ligne est
   suivi par une nouvelle ligne, créée à la relance (Claude Code) : ne l'inscris pas toi-même.
@@ -77,6 +78,10 @@ Pour Claude Code, le skill `liste-de-travail` du plugin porte déjà ces règles
   (`note --fiche <ID> "..."` : l'ID et le chemin te sont donnés par un hook) : après un compactage, c'est elle
   qui fait foi. Dans la liste, « ouvert » veut dire « pas encore prouvé fait » : si tu constates qu'une ligne
   est déjà faite, tu ne la fermes pas, tu le signales (`note --fiche <ID> --genre deja-fait "C-NNNN : la preuve"`).
+  Besoin d'aide, d'une décision ou d'une précision de l'agent principal : `demander --fiche <ID> [--bloque]
+  "question"` ; il en est prévenu et rappelé tant qu'il ne t'a pas répondu (un message à toi). En attendant,
+  continue ce qui ne dépend pas de sa réponse. Si la garde de sécurité refuse une de tes commandes, ne la cite
+  pas en clair dans une note ou une demande : décris-la en mots, ou écris-la dans un fichier.
 - Agent principal : une ligne de la liste d'un AUTRE agent que tu vois déjà faite, bloquante ou à éclaircir ne
   se modifie jamais. Signale-la : `node "<SCRIPT>" signaler --agent <celui qui tient la liste> --projet P C-NNNN
   [--genre deja-fait|bloque|question] "la preuve"`. Un signalement reçu t'est dit à ton prochain événement dans

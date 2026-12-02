@@ -386,10 +386,23 @@ export function texteReponse(entree) {
 const LARGEUR_RAISON = 600;
 const LARGEUR_RAISON_REFUS = 300;
 const LARGEUR_COMMANDE = 160;
+const LARGEUR_CONSIGNE = 900;
+// Ce qui précède la consigne que la garde de sécurité ajoute au refus d'un SOUS-AGENT, et la phrase donnée quand elle n'en ajoute pas.
+const REPERE_CONSIGNE = ' | CONSIGNE SOUS-AGENT : ';
+const CONSIGNE_DE_REPLI = 'Continue ta mission et dis ce refus dans ton rapport.';
 
 // La sortie de la garde de sécurité (scripts/gardes/securite.js) pour une commande : null quand il laisse passer (ou n'avertit que), sinon
 // { genre: 'bloc' | 'ask', raison }. Un continue:false arrête le tour du modèle : c'est ce que la nuit transforme en refus.
+// La consigne d'un sous-agent est mise à part (champ consigne) : le motif est coupé à sa largeur, pas elle.
 export function analyserSortieGarde(sortie) {
+  const complet = estObjet(sortie) && estObjet(sortie.hookSpecificOutput) ? sortie.hookSpecificOutput.permissionDecisionReason : undefined;
+  const i = typeof complet === 'string' ? complet.indexOf(REPERE_CONSIGNE) : -1;
+  if (i < 0) return verdictGarde(sortie);
+  const analyse = verdictGarde({ ...sortie, hookSpecificOutput: { ...sortie.hookSpecificOutput, permissionDecisionReason: complet.slice(0, i) } });
+  return analyse === null ? null : { ...analyse, consigne: nettoyer(complet.slice(i + 3), LARGEUR_CONSIGNE) };
+}
+
+function verdictGarde(sortie) {
   if (!estObjet(sortie)) return null;
   const specifique = estObjet(sortie.hookSpecificOutput) ? sortie.hookSpecificOutput : {};
   const decision = specifique.permissionDecision;
@@ -400,9 +413,10 @@ export function analyserSortieGarde(sortie) {
 }
 
 // Pour chaque motif des raisons de la garde de sécurité (scripts/gardes/securite.js), la voie à prendre à la place. Les motifs suivent les libellés de la garde.
+// Un troisième élément est la voie d'un SOUS-AGENT, quand la première l'enverrait hors de sa mission (liste, autre ligne, réveil).
 const ALTERNATIVES = [
-  [/suppression r[ée]cursive forc[ée]e|suppression r[ée]cursive windows|git clean/i, 'Ne supprime pas en récursif depuis le shell : laisse le dossier en place, note-le pour le réveil de l\'utilisateur, et passe à une autre ligne ouverte.'],
-  [/commit refus|rappel avant commit/i, "Fais réellement l'action de la checklist (migration appliquée, variable posée, fonction déployée, cron actif), confirme-la avec checklist-confirmer.js, puis relance le même commit ; sans action possible, laisse le commit pour le réveil."],
+  [/suppression r[ée]cursive forc[ée]e|suppression r[ée]cursive windows|git clean/i, 'Ne supprime pas en récursif depuis le shell : laisse le dossier en place, note-le pour le réveil de l\'utilisateur, et passe à une autre ligne ouverte.', 'Ne supprime pas en récursif depuis le shell : laisse le dossier en place.'],
+  [/commit refus|rappel avant commit/i, "Fais réellement l'action de la checklist (migration appliquée, variable posée, fonction déployée, cron actif), confirme-la avec checklist-confirmer.js, puis relance le même commit ; sans action possible, laisse le commit pour le réveil.", "Fais réellement l'action de la checklist (migration appliquée, variable posée, fonction déployée, cron actif), confirme-la avec checklist-confirmer.js, puis relance le même commit ; sans action possible, ne committe pas."],
   [/saut des v[ée]rifications de git|--no-verify/i, 'Ne contourne pas les hooks de git : corrige la cause de leur échec, puis recommence le commit.'],
   [/pouss[ée]e forc[ée]e|force push/i, "Ne force pas le push : aucun push n'est fait sans l'ordre de l'utilisateur, garde le commit en local."],
   [/reset --hard/i, 'Ne jette pas de modifications : utilise git stash, ou git restore limité aux fichiers voulus.'],
@@ -412,21 +426,28 @@ const ALTERNATIVES = [
 ];
 const ALTERNATIVE_GENERALE = "Cherche une autre voie qui respecte la règle ; s'il n'y en a pas, note la demande et passe à une autre ligne ouverte.";
 
-export function alternativePourGarde(raison) {
+const ALTERNATIVE_GENERALE_SOUS_AGENT = "Cherche une autre voie qui respecte la règle ; s'il n'y en a pas, laisse cette étape.";
+
+export function alternativePourGarde(raison, sousAgent) {
   const texte = typeof raison === 'string' ? raison : '';
-  const trouvees = ALTERNATIVES.filter(([motif]) => motif.test(texte)).map(([, alternative]) => alternative);
+  const trouvees = ALTERNATIVES.filter(([motif]) => motif.test(texte)).map(([, alternative, pourSousAgent]) => (sousAgent === true && pourSousAgent) || alternative);
+  if (sousAgent === true && trouvees.length === 0) return ALTERNATIVE_GENERALE_SOUS_AGENT;
   return trouvees.length === 0 ? ALTERNATIVE_GENERALE : trouvees.join(' ');
 }
 
 // Ce que le modèle lit à la place du refus qui arrêtait son tour. id : le numéro en boîte de la demande d'accord, ou null.
-export function texteRefusGarde({ genre, raison, id, cause } = {}) {
+// sousAgent (true seulement) : ni ordre de passer à autre chose, ni note pour le réveil ; la consigne de la garde, ou son repli.
+export function texteRefusGarde({ genre, raison, id, cause, sousAgent, consigne } = {}) {
   const motif = nettoyer(raison, LARGEUR_RAISON_REFUS);
-  const alternative = alternativePourGarde(raison);
+  const pourSousAgent = sousAgent === true;
+  const alternative = alternativePourGarde(raison, pourSousAgent);
+  const suite = pourSousAgent ? ` ${nettoyer(consigne, LARGEUR_CONSIGNE) || CONSIGNE_DE_REPLI}` : '';
   if (genre === 'ask') {
     const boite = Number.isInteger(id) && id >= 1 ? ` La demande est notée en boîte (n° ${id}) : il l'autorisera ou la refusera à son réveil.`
-      : CAUSES_NON_NOTEE[cause] ? ` La demande n'a PAS pu être notée en boîte (${CAUSES_NON_NOTEE[cause]}) : note-la dans le fichier contexte pour son réveil.` : '';
-    return `NUIT : cette commande demande l'accord de l'utilisateur (${motif}). Il est absent : elle n'est pas lancée. ${alternative}${boite}`;
+      : CAUSES_NON_NOTEE[cause] ? ` La demande n'a PAS pu être notée en boîte (${CAUSES_NON_NOTEE[cause]}) : ${pourSousAgent ? 'dis-le dans ton rapport' : 'note-la dans le fichier contexte pour son réveil'}.` : '';
+    return `NUIT : cette commande demande l'accord de l'utilisateur (${motif}). Il est absent : elle n'est pas lancée. ${alternative}${boite}` + suite;
   }
+  if (pourSousAgent) return `NUIT : le garde de sécurité refuse cette commande (${motif}). ${alternative}` + suite;
   return `NUIT : le garde de sécurité refuse cette commande (${motif}). L'utilisateur est absent : ne t'arrête pas, change de voie. ${alternative}`;
 }
 

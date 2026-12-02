@@ -75,9 +75,9 @@ export function optionRecommandee(options: unknown): string | null
 export type CauseNonNotee = 'pleine' | 'verrou' | 'ecriture' | 'invalide'
 export function texteRefusQuestion(options?: { id?: number | null; enAttente?: number; options?: unknown; cause?: CauseNonNotee; lot?: number | null; questions?: { id: number | null; titre: string; options?: unknown; cause?: CauseNonNotee }[] }): string
 export function texteReponse(entree: unknown): string | null
-export function analyserSortieGarde(sortie: unknown): { genre: 'bloc' | 'ask'; raison: string } | null
-export function alternativePourGarde(raison: unknown): string
-export function texteRefusGarde(options?: { genre?: string; raison?: string; id?: number | null; cause?: CauseNonNotee }): string
+export function analyserSortieGarde(sortie: unknown): { genre: 'bloc' | 'ask'; raison: string; consigne?: string } | null
+export function alternativePourGarde(raison: unknown, sousAgent?: unknown): string
+export function texteRefusGarde(options?: { genre?: string; raison?: string; id?: number | null; cause?: CauseNonNotee; sousAgent?: unknown; consigne?: string }): string
 export function commandeEntiere(commande: unknown): string
 export function actionDeGarde(options?: { commande?: string; raison?: string }): { titre: string; details: string; options: Option[] }
 export function lignesCandidates(lignes: unknown, session: unknown): Ligne[]

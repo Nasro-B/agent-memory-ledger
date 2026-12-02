@@ -212,6 +212,7 @@ const crypto = require('crypto');
 const { execFileSync } = require('child_process');
 const { resolveCommitTarget } = require('./commande-git.js');
 const config = require('./config.js');
+const verrouSur = require('./verrou-sur.js');
 
 // ---------------------------------------------------------------------------
 // Constantes
@@ -230,6 +231,8 @@ const STATUTS_DEMANDE = ['a-trier', 'converti', 'sans-travail'];
 const MAX_IDS_RAPPEL = 30;
 const DELAI_VERROU_MS = 3000;
 const VERROU_PERIME_MS = 10000;
+// Un détenteur VIVANT garde son verrou jusque-là : au-delà, plus aucun hook ne dure (le plus long est tué à 30 s) et c'est un pid réutilisé.
+const VERROU_ABANDON_MS = 60000;
 const FRAICHEUR_COMMIT_S = 90;
 const CITATION_MIN = 8;
 const OUTILS_FICHIER = ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'];
@@ -254,8 +257,11 @@ const RAISON_SHELL = 'Sur la racine contexte, le shell ne sert qu\'à lire (cat,
 // Depuis : lecture permise, écriture toujours refusée, et une fiche par sous-agent pour ses propres notes.
 // Près de la moitié des lectures encore refusées étaient des boucles sur des C-NNNN.txt : d'où « chercher » par
 // identifiant. Les boucles passent si chaque commande reconnue ne fait que lire.
-const RAISON_SOUS_AGENT = 'Seul l\'orchestrateur écrit dans le fichier contexte. Toi, sous-agent, tu peux le LIRE, jamais le modifier : utilise une commande de lecture vérifiable ; les boucles et scripts passent seulement si chaque étape ne fait que lire (Get-Content, cat, Select-String, rg, git log/show/diff avec --no-textconv, git grep, ou la commande context-ledger « chercher » : chercher C-0151 C-0152 rend ces lignes entières ; --agent claude ou --agent codex pour la liste d\'un autre agent). Ajouter, etat, sans-travail et abandon restent réservés à l\'orchestrateur. Ce que tu trouves se note dans ta fiche (commande « note ») ou dans ton rapport : rends ton résultat à l\'orchestrateur, il mettra le fichier contexte à jour.' + AIDE_TEXTE;
-// Sous-commandes de la CLI qu'un sous-agent peut appeler (lecture) ; « note » en plus, sur sa propre fiche.
+// Ajouté au refus d'un sous-agent : des commandes dont le nom du noyau n'était qu'un ARGUMENT d'un autre script (lancer les
+// bancs, comparer deux copies du noyau) étaient refusées sans qu'on lui dise comment faire.
+const AIDE_NOYAU_AUTRE = ' Pour lancer les bancs ou un script qui reçoit le nom du noyau en argument : `node --test <fichier de test>` ou `node mon-script.js <chemin du noyau>` passent (le nom du noyau n\'y est qu\'un argument). Charger le noyau lui-même (`node -e`, `-p`, `-r`, `--require`, `--import`) reste refusé : il écrit par défaut dans la vraie liste ; charge-le depuis un fichier de test ou un script à toi.';
+const RAISON_SOUS_AGENT = 'Seul l\'orchestrateur écrit dans le fichier contexte. Toi, sous-agent, tu peux le LIRE, jamais le modifier : utilise une commande de lecture vérifiable ; les boucles et scripts passent seulement si chaque étape ne fait que lire (Get-Content, cat, Select-String, rg, git log/show/diff avec --no-textconv, git grep, ou la commande context-ledger « chercher » : chercher C-0151 C-0152 rend ces lignes entières ; --agent claude ou --agent codex pour la liste d\'un autre agent). Ajouter, etat, sans-travail et abandon restent réservés à l\'orchestrateur. Ce que tu trouves se note dans ta fiche (commande « note »), un besoin d\'aide se demande (commande « demander ») ; sinon dans ton rapport : rends ton résultat à l\'orchestrateur, il mettra le fichier contexte à jour.' + AIDE_TEXTE + AIDE_NOYAU_AUTRE;
+// Sous-commandes de la CLI qu'un sous-agent peut appeler (lecture) ; « note » et « demander » en plus, sur sa propre fiche.
 const CLI_SOUS_AGENT = new Set(['lister', 'chercher', 'fiche', 'help', '--help', '-h', 'aide']);
 
 // La racine telle qu'elle peut s'écrire dans une commande sans être résolue (~/, $HOME, %USERPROFILE%...) :
@@ -415,34 +421,25 @@ function chronometrer(cle, fn) {
   try { return fn(); } finally { jalons[cle] += Date.now() - t; } // ancre-mutation:jalons
 }
 
-// Verrou exclusif : fs.openSync(<fichier>.lock, 'wx'), réessais courts jusqu'à 3 s,
-// verrou périmé (processus mort) au-delà de 10 s.
+// Verrou exclusif entre processus (verrou-sur.js) : <fichier>.lock créé en exclusivité, réessais courts jusqu'à 3 s. Un détenteur
+// VIVANT garde son verrou (jusqu'à 60 s), le verrou d'un processus mort est repris après 10 s, et ni le retrait d'un verrou abandonné ni
+// la libération ne touchent le verrou d'un autre (sans cela, un hook lent se faisait voler son verrou : deux écrivains sur la liste en
+// même temps).
 function avecVerrou(fichier, fn) {
   const verrou = fichier + '.lock';
   fs.mkdirSync(lp(path.dirname(verrou)), { recursive: true });
   const limite = Math.min(Date.now() + DELAI_VERROU_MS, echeance); // ancre-mutation:echeance-verrou
+  let jeton = null;
   chronometrer('verrou_ms', () => {
     for (;;) {
-      try {
-        const fd = fs.openSync(lp(verrou), 'wx');
-        try { fs.writeSync(fd, `${process.pid} ${maintenantIso()}`); } finally { fs.closeSync(fd); }
-        break;
-      } catch (e) {
-        if (e.code !== 'EEXIST' && !TRANSITOIRES.has(e.code)) throw e;
-        if (Date.now() > limite) throw new Error(`verrou occupé : ${verrou}`);
-        try {
-          const st = fs.statSync(lp(verrou));
-          if (Date.now() - st.mtimeMs > VERROU_PERIME_MS) {
-            try { fs.unlinkSync(lp(verrou)); } catch (_) { /* un autre l'a déjà retiré */ }
-            continue;
-          }
-        } catch (_) { /* disparu entre-temps : réessayer */ }
-        dormir(10 + Math.floor(Math.random() * 30));
-      }
+      jeton = verrouSur.prendre(verrou, { lp, courtMs: VERROU_PERIME_MS, illisibleMs: VERROU_PERIME_MS, longMs: VERROU_ABANDON_MS }); // ancre-mutation:verrou-prise
+      if (jeton !== null) break;
+      if (Date.now() > limite) throw new Error(`verrou occupé : ${verrou}`);
+      dormir(10 + Math.floor(Math.random() * 30));
     }
   });
   try { return fn(); } finally {
-    try { fs.unlinkSync(lp(verrou)); } catch (_) { /* rien */ }
+    verrouSur.rendre(verrou, jeton, { lp }); // ancre-mutation:verrou-liberation
   }
 }
 
@@ -1726,17 +1723,20 @@ function relancerTache(args) {
   return avecVerrou(cheminSession(args.agent, args.sessionId) + '.tache-' + hashCourt(chaine(args.id)), () => relancerTacheSousVerrou(args));
 }
 
-function finirTache(args) {
-  if (!args.sessionId || !chaine(args.id)) return null;
-  return avecVerrou(cheminSession(args.agent, args.sessionId) + '.tache-' + hashCourt(chaine(args.id)), () => finirTacheSousVerrou(args));
-}
-
-function finirTacheSousVerrou({ agent, sessionId, id, statut, resultat, reprise, livraisonId, dernierMessage }) {
+function finirTacheSousVerrou({ agent, sessionId, id, statut, resultat, reprise, livraisonId, dernierMessage, depuisArret }) {
   validerAgent(agent);
   const cle = chaine(id);
   const s = lireSession(agent, sessionId);
   const t = s && estObjet(s.taches) && s.taches[cle];
   if (!t) return null;
+  // Un arrêt vu en direct (arreterTache) attend sa confirmation : la fin qui le confirme est une livraison en
+  // direct, et elle en reprend la trace (transcript du sous-agent, identité du tour, dernier message).
+  if (depuisArret && estObjet(t.arret)) { // ancre-mutation:arret-confirme
+    reprise = true;
+    resultat = chaine(resultat) || chaine(t.arret.resultat);
+    livraisonId = chaine(livraisonId) || chaine(t.arret.livraisonId);
+    dernierMessage = chaine(dernierMessage) || chaine(t.arret.dernierMessage);
+  }
   if (t.fini && !reprise) return null; // relecture d'une trace, jamais une nouvelle livraison
   const st = chaine(statut) || 'terminé';
   const res = chaine(resultat) || chaine(t.resultat);
@@ -1750,12 +1750,14 @@ function finirTacheSousVerrou({ agent, sessionId, id, statut, resultat, reprise,
     });
     return null;
   }
-  const note = `TERMINÉ (${st}) le ${dateLocale()} : résultat à lire, vérifier et intégrer${res ? ' : ' + res : ''}`; // ancre-mutation:livraison-fin
+  let note = `TERMINÉ (${st}) le ${dateLocale()} : résultat à lire, vérifier et intégrer${res ? ' : ' + res : ''}`; // ancre-mutation:livraison-fin
+  // Arrêté sans rapport : il n'y a pas de résultat à lire, la note dit quoi faire.
+  if (st === SANS_RAPPORT) note = `TERMINÉ (${st}) le ${dateLocale()} : le sous-agent s'est arrêté sans rendre son rapport (refus d'une garde, erreur ou arrêt) : lis son transcript et sa fiche, puis relance-le ou reprends son travail${res ? ' : ' + res : ''}`; // ancre-mutation:fin-sans-rapport
   let close = false;
   try { const l = lireLedger(t.projet, agent).lignes[t.ligne]; close = !l || TERMINAUX.includes(l.statut); } catch (_) { return null; }
   const marquer = ligne => reessayer(() => modifierSession(agent, sessionId, x => {
     const y = estObjet(x.taches) && x.taches[cle];
-    if (y) Object.assign(y, { ligne, fini: maintenantIso(), statut: st, resultat: res, clos: null, annonce: null,
+    if (y) Object.assign(y, { ligne, fini: maintenantIso(), statut: st, resultat: res, clos: null, annonce: null, arret: null, attente: null,
       livraisonId: identite, livraisonsVues: [...new Set([...(y.livraisonsVues || []), identite])].slice(-100) });
   }));
   if (!close) {
@@ -1773,6 +1775,110 @@ function finirTacheSousVerrou({ agent, sessionId, id, statut, resultat, reprise,
   try { reessayer(() => changerEtat({ projet: t.projet, agent, id: ligne, statut: 'ouvert', note })); } catch (_) { /* la ligne existe : seule la note manque */ }
   marquer(ligne);
   return Object.assign({}, t, { id: cle, ligne, statut: st, resultat: res });
+}
+
+function finirTache(args) {
+  if (!args.sessionId || !chaine(args.id)) return null;
+  return avecVerrou(cheminSession(args.agent, args.sessionId) + '.tache-' + hashCourt(chaine(args.id)), () => {
+    const r = finirTacheSousVerrou(args);
+    // Fin confirmée, déjà vue ou sans effet : l'arrêt qui l'attendait est soldé, le filet ne le rejouera pas.
+    if (args.depuisArret || args.reprise) oublierArret(args.agent, args.sessionId, chaine(args.id)); // ancre-mutation:arret-solde
+    return r;
+  });
+}
+
+// ---------------------------------------------------------------------------
+// État réel d'un sous-agent. Constat réel : l'application émet SubagentStop à CHAQUE fin de tour d'un sous-agent, y
+// compris quand il s'arrête en attendant son propre travail de fond (banc lancé en arrière-plan, surveillance). Le
+// suivi le marquait « TERMINÉ » : 13 fois pour un seul sous-agent en une nuit, chaque fois trois secondes avant la
+// notification qui disait l'attente.
+//  - arreterTache : un arrêt vu en direct n'est plus une fin. Il est retenu (session.taches[id].arret) et attend
+//    ce qui le qualifie : la notification (attente, rapport rendu, arrêt sans rapport) ou le rapport lui-même ;
+//  - attendreTache : la notification dit que le sous-agent attend son travail de fond : la ligne reste « agent en
+//    cours », sa note le dit, rien n'est annoncé comme fini ; une fin marquée à tort est défaite ;
+//  - expirerArrets : filet. Un arrêt que rien n'a qualifié après le délai est tenu pour une fin, comme avant : une
+//    fin ne doit jamais se perdre parce qu'une notification a manqué.
+const SANS_RAPPORT = 'sans rapport';
+const DELAI_ARRET_S = 60;
+
+// Délai de confirmation d'un arrêt, en millisecondes (CONTEXT_LEDGER_DELAI_ARRET_S ; 0 : un arrêt est une fin tout de suite).
+function delaiArretMs() {
+  const brut = process.env.CONTEXT_LEDGER_DELAI_ARRET_S;
+  const v = brut === undefined || String(brut).trim() === '' ? NaN : Number(brut);
+  return (Number.isFinite(v) && v >= 0 ? v : DELAI_ARRET_S) * 1000;
+}
+
+function oublierArret(agent, sessionId, cle) {
+  try {
+    const s = lireSession(agent, sessionId);
+    const t = s && estObjet(s.taches) && s.taches[cle];
+    if (!t || !t.arret) return;
+    modifierSession(agent, sessionId, x => { const y = estObjet(x.taches) && x.taches[cle]; if (y) y.arret = null; });
+  } catch (_) { /* soldé au prochain passage */ }
+}
+
+// Arrêt d'un sous-agent vu en direct (SubagentStop). Retourne la tâche à traiter quand l'arrêt vaut fin tout de
+// suite (délai nul), sinon null : rien n'est dit à l'orchestrateur tant que l'arrêt n'est pas qualifié.
+function arreterTache(args) {
+  if (!args.sessionId || !chaine(args.id)) return null;
+  if (delaiArretMs() === 0) return finirTache(Object.assign({}, args, { statut: 'terminé', reprise: true })); // ancre-mutation:arret-delai-nul
+  validerAgent(args.agent);
+  const cle = chaine(args.id);
+  return avecVerrou(cheminSession(args.agent, args.sessionId) + '.tache-' + hashCourt(cle), () => {
+    const s = lireSession(args.agent, args.sessionId);
+    const t = s && estObjet(s.taches) && s.taches[cle];
+    if (!t) return null;
+    reessayer(() => modifierSession(args.agent, args.sessionId, x => {
+      const y = estObjet(x.taches) && x.taches[cle];
+      // L'heure du premier arrêt non qualifié est gardée : c'est elle que le filet compare au délai.
+      if (y) y.arret = { ts: estObjet(y.arret) && y.arret.ts ? y.arret.ts : maintenantIso(), resultat: chaine(args.resultat), livraisonId: chaine(args.livraisonId), dernierMessage: chaine(args.dernierMessage) }; // ancre-mutation:arret-retenu
+    }));
+    return null;
+  });
+}
+
+// La notification dit que le sous-agent s'est arrêté en attendant son propre travail de fond, sans rapport rendu.
+// Retourne { ligne, titre } quand la note de la ligne a été écrite, sinon null.
+function attendreTache(args) {
+  if (!args.sessionId || !chaine(args.id)) return null;
+  validerAgent(args.agent);
+  const { agent, sessionId } = args;
+  const cle = chaine(args.id);
+  return avecVerrou(cheminSession(agent, sessionId) + '.tache-' + hashCourt(cle), () => {
+    const s = lireSession(agent, sessionId);
+    const t = s && estObjet(s.taches) && s.taches[cle];
+    if (!t) return null;
+    let close = false;
+    try { const l = lireLedger(t.projet, agent).lignes[t.ligne]; close = !l || TERMINAUX.includes(l.statut); } catch (_) { return null; }
+    // Une seule écriture par attente : la note ne change que la première fois, ou pour défaire une fin marquée à tort.
+    const ecrire = !close && (!t.attente || !!t.fini); // ancre-mutation:attente-une-ecriture
+    if (ecrire) {
+      const depuis = Date.parse(t.relance || t.lance || '');
+      const note = `agent en cours depuis ${dateLocale(Number.isFinite(depuis) ? new Date(depuis) : new Date())} : en attente de son propre travail de fond depuis ${dateLocale()}, rapport pas encore rendu`; // ancre-mutation:attente-note
+      try { reessayer(() => changerEtat({ projet: t.projet, agent, id: t.ligne, statut: 'en-cours', note })); } catch (_) { /* close entre-temps : rien à dire */ }
+    }
+    reessayer(() => modifierSession(agent, sessionId, x => {
+      const y = estObjet(x.taches) && x.taches[cle];
+      if (!y) return;
+      y.arret = null;
+      if (close) return;
+      y.attente = y.attente || maintenantIso();
+      if (y.fini) Object.assign(y, { fini: null, statut: null, annonce: null }); // ancre-mutation:attente-defait-la-fin
+    }));
+    return ecrire ? { ligne: t.ligne, titre: t.titre } : null;
+  });
+}
+
+// Filet : les arrêts que rien n'a qualifié depuis le délai deviennent des fins. Appelé avant chaque texte de suivi.
+function expirerArrets(agent, sessionId) {
+  const s = lireSession(agent, sessionId);
+  const taches = s && estObjet(s.taches) ? s.taches : {};
+  const delai = delaiArretMs();
+  for (const [id, t] of Object.entries(taches)) {
+    if (!estObjet(t) || !estObjet(t.arret) || t.clos) continue;
+    if (Date.now() - (Date.parse(t.arret.ts || '') || 0) < delai) continue; // ancre-mutation:arret-delai
+    try { finirTache({ agent, sessionId, id, statut: 'terminé', depuisArret: true }); } catch (_) { /* réessayé au prochain événement */ }
+  }
 }
 
 // Tâches terminées dont la ligne n'est pas close, et tâches encore en cours. Une tâche dont la ligne est
@@ -1818,14 +1924,28 @@ function tacheParAlias(agent, sessionId, alias) {
   return id || null;
 }
 
+// Un sous-agent arrêté sans rapport n'a pas de résultat à lire : c'est dit en clair partout où il est nommé.
+function nomTache(t) {
+  return `${t.ligne} « ${t.titre} »${t.statut === SANS_RAPPORT ? ' ARRÊTÉ SANS RAPPORT (relance-le ou reprends son travail)' : ''}`; // ancre-mutation:sans-rapport-dit
+}
+
 function decrireTache(t) {
-  const details = [t.resultat ? `résultat : ${t.resultat}` : '', t.fiche && t.notes ? `sa fiche, ${t.notes} note(s) : ${t.fiche}` : ''].filter(Boolean);
-  return `${t.ligne} « ${t.titre} »${details.length ? ` (${details.join(' ; ')})` : ''}`;
+  const details = [t.resultat ? `${t.statut === SANS_RAPPORT ? 'son transcript' : 'résultat'} : ${t.resultat}` : '', t.fiche && t.notes ? `sa fiche, ${t.notes} note(s) : ${t.fiche}` : ''].filter(Boolean);
+  return `${nomTache(t)}${details.length ? ` (${details.join(' ; ')})` : ''}`;
 }
 
 // Rappel de fin de tour : livraisons non traitées et non citées dans la réponse de l'orchestrateur.
 // Un état inchangé ne bloque pas chaque tour. Le résultat reste conservé jusqu'à sa preuve de traitement.
-function texteLivraisons({ agent, sessionId, dernierMessage }) {
+function texteLivraisons(args) {
+  const fins = texteLivraisonsTerminees(args);
+  // Fin de tour : les questions et blocages de sous-agents restés sans réponse, une fois par état.
+  let questions = '';
+  try { questions = texteQuestionsSansReponse({ agent: args.agent, sessionId: args.sessionId, mode: 'stop' }); } catch (_) { questions = ''; } // ancre-mutation:questions-fin-de-tour
+  return [fins, questions].filter(Boolean).join('\n');
+}
+
+function texteLivraisonsTerminees({ agent, sessionId, dernierMessage }) {
+  try { expirerArrets(agent, sessionId); } catch (_) { /* filet : réessayé au prochain événement */ } // ancre-mutation:arret-filet-fin-de-tour
   let etat;
   try { etat = livraisons({ agent, sessionId }); } catch (_) { return ''; }
   const msg = chaine(dernierMessage);
@@ -1846,7 +1966,7 @@ function texteLivraisons({ agent, sessionId, dernierMessage }) {
 }
 
 function texteEnCours(etat) {
-  const un = t => (t.notes ? `${t.ligne}, ${t.notes} note(s) dans sa fiche` : t.ligne);
+  const un = t => [t.ligne, t.attente ? 'en attente de son travail de fond' : '', t.notes ? `${t.notes} note(s) dans sa fiche` : ''].filter(Boolean).join(', '); // ancre-mutation:attente-dite
   return etat.enCours.length ? ` Encore en cours : ${etat.enCours.length} (${etat.enCours.slice(0, MAX_LIVRAISONS).map(un).join(' ; ')}).` : '';
 }
 
@@ -1889,7 +2009,27 @@ const CONSIGNES_SIGNALEMENT = {
   question: 'Réponds-lui.',
 };
 
-function texteSignalements(agent, sessionId, taches) {
+// Demande d'aide d'un sous-agent à l'agent principal. Une question ou un blocage dit une fois puis oublié n'était jamais
+// rappelé, et rien ne disait COMMENT répondre. Le rappel dure jusqu'à ce que l'agent principal ait envoyé un message à CE
+// sous-agent (reponduLe, noté par repondreTache), que le sous-agent ait fini (sa livraison est alors rappelée) ou que sa
+// ligne soit close.
+const GENRES_ATTENTE_REPONSE = new Set(['question', 'bloque']);
+
+// Comment répondre à un sous-agent. Claude Code : l'outil SendMessage, to = identifiant du sous-agent. Codex : son
+// outil d'envoi de message (send_message), target = chemin de la tâche (/root/<tâche>), relevé dans des rollouts réels.
+function outilEnvoi(agent, id, alias) {
+  return agent === 'claude'
+    ? `l'outil SendMessage avec to = "${id}" (le message relance le sous-agent s'il s'est arrêté)`
+    : `l'outil d'envoi de message de Codex (send_message${alias ? ` avec target = "${alias}"` : ''}, ou followup_task)`;
+}
+
+function commentRepondre(agent, id, alias) {
+  const outil = outilEnvoi(agent, id, alias);
+  return `Pour lui répondre : ${outil}. Tant que tu ne lui as pas répondu, ce rappel revient (fin de tour, nouveau message, reprise, compactage) ; si la réponse n'est pas à toi, dis à l'utilisateur ce qu'il doit décider.`;
+}
+
+// annonces : reçoit « id|date » de chaque signalement dit ici (le rappel des questions ne les redit pas au même événement).
+function texteSignalements(agent, sessionId, taches, annonces) {
   const out = [];
   const vus = {};
   for (const [id, t] of Object.entries(taches)) {
@@ -1900,7 +2040,9 @@ function texteSignalements(agent, sessionId, taches) {
     const deja = Number.isInteger(t.signalVus) ? t.signalVus : 0;
     if (liste.length <= deja) continue; // ancre-mutation:fiche-signalement
     for (const g of liste.slice(deja)) {
-      out.push(`Signalement du sous-agent ${t.ligne} « ${t.titre} » (${g.genre}) : « ${chaine(g.texte)} ». ${CONSIGNES_SIGNALEMENT[g.genre] || ''} Sa fiche : ${index.fiche}.`);
+      const repondre = GENRES_ATTENTE_REPONSE.has(g.genre) ? ` ${commentRepondre(agent, id, t.alias)}` : ''; // ancre-mutation:signalement-comment-repondre
+      out.push(`Signalement du sous-agent ${t.ligne} « ${t.titre} » (${g.genre}) : « ${chaine(g.texte)} ». ${CONSIGNES_SIGNALEMENT[g.genre] || ''} Sa fiche : ${index.fiche}.${repondre}`);
+      if (annonces) annonces.add(`${id}|${g.le}`);
     }
     vus[id] = liste.length;
   }
@@ -1921,6 +2063,7 @@ function texteSignalements(agent, sessionId, taches) {
 // simple outil : le rappel y reste borné par son délai.
 function texteSuiviEnCours({ agent, sessionId, force }) {
   validerAgent(agent);
+  try { expirerArrets(agent, sessionId); } catch (_) { /* filet : réessayé au prochain événement */ } // ancre-mutation:arret-filet
   const s = lireSession(agent, sessionId);
   // Signalements d'un autre agent principal sur une ligne de cette liste (boîte de l'agent).
   let agents = '';
@@ -1929,10 +2072,118 @@ function texteSuiviEnCours({ agent, sessionId, force }) {
   let commits = '';
   try { commits = texteCommitsAgents(agent, sessionId, s); } catch (_) { commits = ''; } // ancre-mutation:commits-agents-annonce
   const taches = s && estObjet(s.taches) ? s.taches : {};
-  if (!Object.values(taches).some(t => estObjet(t) && !t.clos)) return [agents, commits].filter(Boolean).join('\n');
-  const signalements = texteSignalements(agent, sessionId, taches);
+  // Refus d'une garde de sécurité à un sous-agent (trace écrite par la garde) : dit une fois, sans la commande.
+  let refus = '';
+  try { refus = texteRefusGardes(agent, sessionId, taches); } catch (_) { refus = ''; } // ancre-mutation:refus-garde-dit
+  if (!Object.values(taches).some(t => estObjet(t) && !t.clos)) return [agents, commits, refus].filter(Boolean).join('\n');
+  const annonces = new Set();
+  const signalements = texteSignalements(agent, sessionId, taches, annonces);
+  // Événement forcé : les questions et blocages encore sans réponse sont redits, sauf ceux que le signalement vient de dire.
+  let questions = '';
+  if (force) { try { questions = texteQuestionsSansReponse({ agent, sessionId, mode: 'force', exclues: annonces }); } catch (_) { questions = ''; } } // ancre-mutation:questions-forcees
   const fins = texteFinsEtRappel(agent, sessionId, s, taches, !!force);
-  return [agents, commits, signalements, fins].filter(Boolean).join('\n');
+  return [agents, commits, refus, signalements, questions, fins].filter(Boolean).join('\n');
+}
+
+// Refus d'une garde de sécurité à un sous-agent. Constat réel : un sous-agent cite en clair ce que la garde refuse, la garde
+// refuse et son tour peut s'arrêter sans rapport, et l'agent principal ne sait rien. La garde écrit une ligne par refus de
+// sous-agent dans <racine>/.refus-gardes/<session>.jsonl : { le, garde, regles, agent_id, outil }, JAMAIS la commande. Dit ici
+// une fois par refus (nombre de lignes déjà dites, gardé dans la session).
+const MAX_REFUS_DITS = 10;
+function texteRefusGardes(agent, sessionId, taches) {
+  const sid = chaine(sessionId).replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 120);
+  if (!sid) return '';
+  const brut = chaine(lireTexte(path.join(racine(), '.refus-gardes', `${sid}.jsonl`)) || '');
+  const lignes = brut.split('\n').filter(l => l.trim());
+  const s = lireSession(agent, sessionId);
+  const deja = s && Number.isInteger(s.refusGardesVus) ? s.refusGardesVus : 0;
+  if (lignes.length <= deja) return '';
+  const dits = [];
+  let dernier = null;
+  for (const l of lignes.slice(deja)) {
+    let o = null;
+    try { o = JSON.parse(l); } catch (_) { o = null; }
+    if (!estObjet(o)) continue;
+    const id = chaine(o.agent_id);
+    const t = estObjet(taches) && estObjet(taches[id]) ? taches[id] : null;
+    dernier = { id, t };
+    const regles = (Array.isArray(o.regles) ? o.regles : []).map(chaine).filter(Boolean).join(', ') || 'règle non précisée';
+    dits.push(`${t ? `${t.ligne} « ${t.titre} » (${id})` : `(${id})`} : ${chaine(o.garde) || 'garde'}, règle ${regles}`);
+  }
+  try {
+    reessayer(() => modifierSession(agent, sessionId, x => { x.refusGardesVus = lignes.length; })); // ancre-mutation:refus-garde-une-fois
+  } catch (_) { /* redit au prochain événement : mieux qu'un refus jamais dit */ }
+  if (!dits.length) return '';
+  const envoi = dernier && dernier.id ? ` (${outilEnvoi(agent, dernier.id, dernier.t && dernier.t.alias)})` : '';
+  return `Une garde de sécurité a REFUSÉ une commande de sous-agent (${dits.slice(0, MAX_REFUS_DITS).join(' ; ')})${dits.length > MAX_REFUS_DITS ? ` ; et ${dits.length - MAX_REFUS_DITS} autre(s)` : ''}. La commande refusée n'est pas recopiée ici, et le refus peut avoir mis fin à son tour sans rapport : lis son transcript et sa fiche, puis relance-le${envoi} en lui disant de décrire en mots ce que la garde refuse, ou de le mettre dans un fichier, au lieu de le citer ; ou reprends son travail.`;
+}
+
+// Questions et blocages de sous-agents encore SANS réponse : sous-agent en cours (ni fini, ni clos, ligne ouverte) dont une
+// question ou un blocage est postérieur au dernier message que l'agent principal lui a envoyé.
+function questionsSansReponse(agent, sessionId, exclues) {
+  const s = lireSession(agent, sessionId);
+  const taches = s && estObjet(s.taches) ? s.taches : {};
+  const etats = {};
+  const out = [];
+  for (const [id, t] of Object.entries(taches)) {
+    if (!estObjet(t) || t.clos || t.fini) continue; // ancre-mutation:question-agent-fini
+    let index = null;
+    try { index = lireIndexFiche(agent, id); } catch (_) { index = null; }
+    const liste = index && Array.isArray(index.signalements) ? index.signalements : [];
+    const repondu = Date.parse(t.reponduLe || '') || 0;
+    const attente = liste.filter(g => GENRES_ATTENTE_REPONSE.has(g.genre)
+      && (Date.parse(g.le || '') || 0) > repondu // ancre-mutation:question-repondue
+      && !(exclues && exclues.has(`${id}|${g.le}`)));
+    if (!attente.length) continue;
+    let e = etats[t.projet];
+    if (!e) { try { e = etats[t.projet] = lireLedger(t.projet, agent); } catch (_) { continue; } }
+    const l = e.lignes[t.ligne];
+    if (!l || TERMINAUX.includes(l.statut)) continue; // ancre-mutation:question-ligne-close
+    out.push({ id, t, attente });
+  }
+  return out;
+}
+
+// mode « force » : tout ce qui attend, à chaque fois. mode « stop » : fin de tour, une fois par état (comme les livraisons :
+// un état inchangé ne relance pas chaque tour).
+function texteQuestionsSansReponse({ agent, sessionId, mode, exclues }) {
+  const liste = questionsSansReponse(agent, sessionId, exclues);
+  if (!liste.length) return '';
+  if (mode === 'stop') {
+    const empreinte = hashCourt(JSON.stringify(liste.map(x => [x.id, x.attente.map(g => g.le)]).sort()));
+    const deja = modifierSession(agent, sessionId, s => {
+      if (s.rappelQuestionsStop === empreinte) return true; // ancre-mutation:questions-une-fois-par-etat
+      s.rappelQuestionsStop = empreinte;
+      return false;
+    });
+    if (deja) return '';
+  }
+  const dit = x => {
+    const g = x.attente[x.attente.length - 1];
+    const plus = x.attente.length > 1 ? ` (+ ${x.attente.length - 1} plus ancienne(s))` : '';
+    return `${x.t.ligne} « ${x.t.titre} » (${x.id}) : ${g.genre === 'bloque' ? 'BLOQUÉ' : 'question'} « ${chaine(g.texte)} »${plus}`;
+  };
+  const un = liste[0];
+  return `Sous-agent(s) qui attendent TA réponse (${liste.length}) : ${liste.slice(0, MAX_LIVRAISONS).map(dit).join(' ; ')}. ${commentRepondre(agent, un.id, un.t.alias)}`;
+}
+
+// Message envoyé à un sous-agent suivi (SendMessage chez Claude, send_message chez Codex) : ses questions et blocages d'avant
+// sont répondus. cible : identifiant du sous-agent (ou son début, 7 caractères au moins) ou chemin de sa tâche. Retourne
+// l'identifiant de la tâche trouvée, ou null.
+function repondreTache({ agent, sessionId, cible }) {
+  validerAgent(agent);
+  const c = chaine(cible).trim();
+  if (!sessionId || !c) return null;
+  const s = lireSession(agent, sessionId);
+  const taches = s && estObjet(s.taches) ? s.taches : {};
+  const id = Object.keys(taches).find(k => estObjet(taches[k]) && !taches[k].clos
+    && (k === c || (c.length >= 7 && k.startsWith(c)) || (!!taches[k].alias && taches[k].alias === c)));
+  if (!id) return null;
+  reessayer(() => modifierSession(agent, sessionId, x => {
+    const y = estObjet(x.taches) && x.taches[id];
+    if (y) y.reponduLe = maintenantIso(); // ancre-mutation:reponse-notee
+  }));
+  return id;
 }
 
 // Trouvé dans une session réelle : l'événement de fin du sous-agent marque la fin sans rien dire à
@@ -1958,7 +2209,7 @@ function texteFinsEtRappel(agent, sessionId, s, taches, force) {
   if (!nouvelles.length && !complet) return '';
   noterAnnonce(agent, sessionId, nouvelles, complet);
   if (!complet) return texteFins(nouvelles);
-  const liste = etat.attente.slice(0, MAX_LIVRAISONS).map(t => (force ? decrireTache(t) : `${t.ligne} « ${t.titre} »`)).join(' ; '); // ancre-mutation:chemin-du-resultat
+  const liste = etat.attente.slice(0, MAX_LIVRAISONS).map(t => (force ? decrireTache(t) : nomTache(t))).join(' ; '); // ancre-mutation:chemin-du-resultat
   const plus = etat.attente.length > MAX_LIVRAISONS ? ` ; et ${etat.attente.length - MAX_LIVRAISONS} autre(s)` : '';
   return `Rappel : ${etat.attente.length} sous-agent(s) TERMINÉ(S) dont le résultat n'est toujours pas traité : ${liste}${plus}. N'attends pas la fin du tour : dès que l'étape en cours est finie, lis chaque résultat (son chemin est dans la note de sa ligne), vérifie-le, intègre-le, puis cite [ctx C-NNNN] dans l'historique.${texteEnCours(etat)}`;
 }
@@ -2229,6 +2480,12 @@ function noterFiche({ agent, id, genre, texte }) {
 
 function commandeNote(script, id, suite) { return `node "${chaine(script).replace(/\\/g, '/')}" note --fiche ${id} ${suite}`; }
 
+// Demande d'aide : la commande courte à retenir, et quoi faire en attendant la réponse.
+function TEXTE_DEMANDER_AIDE(script, id) {
+  const s = `node "${chaine(script).replace(/\\/g, '/')}"`;
+  return `Besoin d'aide, d'une décision ou d'une précision de l'orchestrateur : \`${s} demander --fiche ${id} "ta question"\` (\`--bloque\` si tu ne peux plus avancer) ; il en est prévenu et rappelé tant qu'il ne t'a pas répondu. Une demande s'écrit dans ta fiche, ${SAUF_INTERDIT} (dis alors ta question dans ton rapport). En attendant : continue ce qui ne dépend pas de sa réponse ; si plus rien n'avance, finis ton tour en disant clairement ce que tu attends (il t'enverra sa réponse comme un message).`;
+}
+
 // Lecture seule de la liste de l'orchestrateur : dit au sous-agent comment la lire, et ce qui lui est fermé.
 function texteLectureSeule(script, projet) {
   const s = `node "${chaine(script).replace(/\\/g, '/')}"`;
@@ -2260,6 +2517,7 @@ function texteConsigneSousAgent({ agent, id, script }) {
     NE_DEVIE_PAS, // ancre-mutation:consigne-ne-devie-pas
     `${RESERVE_FICHE} Sinon,${recopier} note dans ta fiche ton avancement et ce que tu trouves, au fil du travail, pour ne rien perdre si ton contexte est compacté : \`${commandeNote(script, index.id, '"fait : ... ; reste : ... ; à inscrire : ..."')}\`. Après un compactage, c'est ta fiche qui fait foi, pas le résumé.`, // ancre-mutation:consigne-reserve
     `${texteLectureSeule(script, index.projet)} Dans cette liste, ${OUVERT_NEST_PAS_PAS_FAIT} Si tu constates qu'une ligne est déjà faite, tu ne la fermes pas : signale-le avec \`${commandeNote(script, index.id, '--genre deja-fait "C-NNNN : la preuve"')}\`, l'orchestrateur vérifiera. Même commande avec --genre bloque ou --genre question quand tu attends quelque chose de lui.`,
+    `${TEXTE_DEMANDER_AIDE(script, index.id)}`, // ancre-mutation:consigne-demander
   ].join('\n');
 }
 
@@ -2345,6 +2603,7 @@ function texteRepriseSousAgent({ agent, id, script }) {
     `Fichier contexte : ton contexte de sous-agent vient d'être compacté. Voici ta fiche (${f.index.fiche}) : c'est elle qui fait foi pour ta mission et ton avancement, pas le résumé de compactage.${relance}${coupe ? ' Elle est coupée ici : relis le fichier entier avant de continuer.' : ''}${sansMission}`,
     entete, m, n,
     `Continue à y noter ton avancement, ${SAUF_INTERDIT} : \`${commandeNote(script, f.index.id, '"..."')}\`. ${NE_DEVIE_PAS} ${texteLectureSeule(script, f.index.projet)}`, // ancre-mutation:reprise-reserve
+    TEXTE_DEMANDER_AIDE(script, f.index.id), // ancre-mutation:reprise-demander
   ].filter(Boolean).join('\n\n');
 }
 
@@ -2992,11 +3251,131 @@ function commandeViseRacine(cmd, cwd) {
 }
 
 // Appel de la CLI ou du noyau context-ledger (avec ou sans .js, require compris).
+// Forme LARGE : le nom n'importe où après le lanceur. Gardée pour le texte qui n'est pas une commande shell (JSON d'un
+// outil générique, reste d'un appel Codex) où l'on ne sait pas lire les guillemets.
 function appelleCli(texte) {
   return /\b(?:node|nodejs|bun|deno|npx|tsx)(?:\.exe)?["']?\s+[^|;&\r\n]*context-ledger(?:-core)?(?:\.js)?(?![\w.-])/i.test(chaine(texte));
 }
 
-// Appel de la CLI par un sous-agent : lecture (lister, chercher, fiche) ou note sur SA fiche, rien d'autre.
+// Forme PRÉCISE, pour une commande shell d'un sous-agent (constat réel : des commandes refusées à tort dont aucune n'appelait la
+// liste). Le nom context-ledger n'est un appel que si
+//  - c'est le SCRIPT que node lance (ou un module préchargé par -r, --require, --import, --loader) ;
+//  - ou si le code passé à -e, -p, --eval, --print le nomme.
+// Un nom qui n'est qu'un ARGUMENT d'un autre script (node comparer.js noyau.js) n'est pas un appel. Tout ce qui n'est pas lisible
+// avec certitude (option inconnue, guillemet non fermé, joker, substitution) reste un appel : la garde refuse ce qu'elle ne sait
+// pas prouver. Autre lanceur que node : forme large, inchangée.
+const RE_MENTION_LEDGER = /context-ledger(?:-core)?(?:\.js)?(?![\w.-])/i;
+const RE_LANCEUR = /\b(node|nodejs|bun|deno|npx|tsx)(?:\.exe)?["']?\s+/gi;
+const OPTIONS_CODE_NODE = new Set(['-e', '--eval', '-p', '--print', '-pe']);
+const OPTIONS_CHARGEMENT_NODE = new Set(['-r', '--require', '--import', '--loader', '--experimental-loader']);
+const OPTIONS_VALEUR_NODE = new Set(['--input-type', '--env-file', '-C', '--conditions', '--title', '--disable-warning']);
+const OPTIONS_DRAPEAU_NODE = new Set(['--test', '--check', '-c', '--no-warnings', '--trace-warnings', '--trace-deprecation',
+  '--no-deprecation', '--throw-deprecation', '--enable-source-maps', '--experimental-vm-modules', '--expose-gc',
+  '--harmony', '--use-strict', '--watch', '--preserve-symlinks', '--no-experimental-fetch']);
+const RE_EXPANSION_SHELL = /[$`*?[~%(){}<>]/;
+
+// Texte d'une commande depuis `debut` jusqu'au premier séparateur (| ; & fin de ligne) HORS guillemets.
+function resteDeCommande(t, debut) {
+  let q = '';
+  let i = debut;
+  for (; i < t.length; i++) {
+    const c = t[i];
+    if (q) {
+      if (q === '"' && c === '\\' && t[i + 1] === '"') { i++; continue; }
+      if (c === q) q = '';
+      continue;
+    }
+    if (c === '"' || c === '\'') { q = c; continue; }
+    if (/[|;&\r\n]/.test(c)) break;
+  }
+  return { texte: t.slice(debut, i), ferme: !q };
+}
+
+// Mots d'un segment, guillemets retirés ; null si un guillemet n'est pas fermé.
+function motsDeCommande(texte) {
+  const mots = [];
+  let i = 0;
+  while (i < texte.length) {
+    while (i < texte.length && /\s/.test(texte[i])) i++;
+    if (i >= texte.length) break;
+    let valeur = '';
+    while (i < texte.length && !/\s/.test(texte[i])) {
+      const c = texte[i];
+      if (c === '"' || c === '\'') {
+        let j = i + 1;
+        for (; j < texte.length && texte[j] !== c; j++) {
+          if (c === '"' && texte[j] === '\\' && texte[j + 1] === '"') { valeur += '"'; j++; } else valeur += texte[j];
+        }
+        if (j >= texte.length) return null;
+        i = j + 1;
+      } else { valeur += c; i++; }
+    }
+    mots.push(valeur);
+  }
+  return mots;
+}
+
+// Lecture des options de node : { appel } vrai si le nom est lancé ou ne peut pas être écarté ; { evals } les codes passés à -e/-p.
+function analyseLanceurNode(mots) {
+  const evals = [];
+  let test = false;
+  let i = 0;
+  while (i < mots.length) {
+    const m = mots[i];
+    if (m === '--') { i++; break; }
+    if (!m.startsWith('-') || m === '-') break;
+    const eq = m.indexOf('=');
+    const nom = eq > 0 ? m.slice(0, eq) : m;
+    const val = eq > 0 ? m.slice(eq + 1) : null;
+    const valeur = () => (val !== null ? val : mots[++i]);
+    if (OPTIONS_CODE_NODE.has(nom)) {
+      const v = valeur();
+      if (v === undefined) return { appel: true };
+      evals.push(v);
+    } else if (OPTIONS_CHARGEMENT_NODE.has(nom) || OPTIONS_VALEUR_NODE.has(nom)) {
+      const v = valeur();
+      if (v === undefined || RE_MENTION_LEDGER.test(v)) return { appel: true }; // ancre-mutation:cli-prechargement
+    } else if (OPTIONS_DRAPEAU_NODE.has(nom) && val === null) {
+      if (nom === '--test') test = true;
+    } else if (val !== null && /^--[a-z][a-z0-9-]*$/i.test(nom)) {
+      if (RE_MENTION_LEDGER.test(val)) return { appel: true };
+    } else return { appel: true }; // ancre-mutation:cli-option-inconnue
+    i++;
+  }
+  // Un code en ligne (-e, -p) qui nomme le noyau est un appel ; ses mots restants sont ses arguments, que le code peut charger
+  // sans les nommer : un nom parmi eux reste refusé aussi.
+  if (evals.length) {
+    if (evals.some(code => RE_MENTION_LEDGER.test(code))) return { appel: true }; // ancre-mutation:cli-code-en-ligne
+    if (mots.slice(i).some(c => RE_MENTION_LEDGER.test(c))) return { appel: true }; // ancre-mutation:cli-argument-du-code
+    return { appel: false };
+  }
+  const restants = mots.slice(i);
+  // --test : chaque mot est un fichier de test, donc un script lancé.
+  for (const c of test ? restants : restants.slice(0, 1)) {
+    if (RE_EXPANSION_SHELL.test(c) || RE_MENTION_LEDGER.test(c)) return { appel: true }; // ancre-mutation:cli-script-vise
+  }
+  return { appel: false };
+}
+
+function appelleCliShell(texte) {
+  const t = chaine(texte);
+  let i = 0;
+  for (;;) {
+    RE_LANCEUR.lastIndex = i;
+    const m = RE_LANCEUR.exec(t);
+    if (!m) return false;
+    i = m.index + 1;
+    const { texte: reste, ferme } = resteDeCommande(t, m.index + m[0].length);
+    if (!RE_MENTION_LEDGER.test(reste)) continue;
+    const lanceur = m[1].toLowerCase();
+    if (lanceur !== 'node' && lanceur !== 'nodejs') return true; // ancre-mutation:cli-autre-lanceur
+    const mots = ferme ? motsDeCommande(reste) : null;
+    if (!mots) return true;
+    if (analyseLanceurNode(mots).appel) return true;
+  }
+}
+
+// Appel de la CLI par un sous-agent : lecture (lister, chercher, fiche), ou note et demande d'aide sur SA fiche, rien d'autre.
 function cliPermiseAuSousAgent(seg, agentId) {
   const m = RE_CLI_SEGMENT.exec(seg);
   if (!m) return false;
@@ -3004,7 +3383,8 @@ function cliPermiseAuSousAgent(seg, agentId) {
   const commande = (/^["']?([a-z-]+)["']?(?=\s|$)/i.exec(suite) || [])[1];
   if (!commande) return false;
   if (CLI_SOUS_AGENT.has(commande.toLowerCase())) return true;
-  if (commande.toLowerCase() !== 'note' || !agentId) return false;
+  // note et demander (demande d'aide, même effet qu'une note de genre question ou bloque) : sur SA fiche seulement.
+  if (!['note', 'demander'].includes(commande.toLowerCase()) || !agentId) return false; // ancre-mutation:demander-sous-agent
   const fiche = (/(?:^|\s)--fiche(?:=|\s+)["']?([A-Za-z0-9_-]+)["']?(?=\s|$)/.exec(suite) || [])[1];
   return fiche === agentId; // ancre-mutation:note-propre-fiche
 }
@@ -3197,7 +3577,7 @@ function cliSeuleDuSousAgent(cmd, agentId) {
   const c = chaine(cmd);
   if (/\$\(|`/.test(c)) return false;
   if (lectureAmbigue(c)) return false; // ancre-mutation:cli-ambigue
-  const appels = segmentsDe(c).map(s => s.replace(/^[&\s]+/, '')).filter(s => appelleCli(s));
+  const appels = segmentsDe(c).map(s => s.replace(/^[&\s]+/, '')).filter(s => appelleCliShell(s));
   return appels.length > 0 && appels.every(s => RE_CLI_SEGMENT.test(s) && cliPermiseAuSousAgent(s, agentId));
 }
 
@@ -3783,7 +4163,7 @@ function gardeOutil({ input, generique, powershell }) {
       // Lecture permise, écriture refusée ; CLI : lecture, ou note sur sa propre fiche.
       const qui = { agentId: chaine(inp.agent_id) };
       if (touche) return lecture(qui) || texte(qui) ? null : RAISON_SOUS_AGENT; // ancre-mutation:lecture-sous-agent
-      if (appelleCli(cmd)) return lecture(qui) || cliSeuleDuSousAgent(cmd, qui.agentId) || texte(qui) ? null : RAISON_SOUS_AGENT;
+      if (appelleCliShell(cmd)) return lecture(qui) || cliSeuleDuSousAgent(cmd, qui.agentId) || texte(qui) ? null : RAISON_SOUS_AGENT;
       return null;
     }
     if (!touche) return null;
@@ -4059,13 +4439,15 @@ const USAGE = [
   '  fiche <ID du sous-agent>                                       (affiche la fiche d\'un sous-agent)',
   '  note --fiche <ID du sous-agent> [--genre mission|fait|reste|a-inscrire] "texte"   (ajoute une note à la fiche)',
   '       --genre deja-fait|bloque|question : la note est aussi signalée à l\'orchestrateur, à son prochain événement',
+  '  demander --fiche <ID du sous-agent> [--bloque] "question"      (demande d\'aide à l\'orchestrateur : question, ou --bloque si tu ne peux plus avancer)',
+  '       l\'orchestrateur en est prévenu et rappelé jusqu\'à sa réponse (un message à toi) ; continue ce qui ne dépend pas d\'elle',
   '  help                                                           (cette aide)',
   '  signaler --agent A --projet P C-NNNN [--genre deja-fait|bloque|question] "texte"   (agent principal seulement)',
   '       prévient l\'agent A qu\'une ligne de SA liste est déjà faite, le bloque ou pose question ; A la vérifie',
   '       et ne la ferme que sur sa propre preuve',
   '  (--fichier <chemin> : lit le texte libre dans un fichier UTF-8)',
   'etat ne marque jamais « fait ». traiter exige un fichier de preuve et conserve le recu de verification.',
-  'Sous-agents : lister, chercher, fiche et help en lecture ; note sur leur propre fiche ; rien d\'autre.',
+  'Sous-agents : lister, chercher, fiche et help en lecture ; note et demander sur leur propre fiche ; rien d\'autre.',
 ].join('\n');
 
 // Recherche en lecture seule dans la liste d'un projet : texte intégral et note des lignes C, texte des
@@ -4169,7 +4551,7 @@ function executerCli(argv, { agent, script }) {
     // Aide (appelée aussi par les sous-agents) : rien à lire ni à écrire.
     if (['help', '--help', '-h', 'aide'].includes(commande)) return ok(USAGE); // ancre-mutation:cli-help
     // Lecture, fiches et signalements : rien à vérifier ni à écrire dans la liste de l'appelant.
-    if (!['chercher', 'fiche', 'note', 'signaler'].includes(commande)) {
+    if (!['chercher', 'fiche', 'note', 'demander', 'signaler'].includes(commande)) {
       try { assurerIntegrite(agent); } catch (_) { /* chaque écriture revérifie sous verrou */ }
     }
     const { opts, pos } = analyserArgs(reste);
@@ -4232,6 +4614,15 @@ function executerCli(argv, { agent, script }) {
         if (!opts.fiche) throw new Error('note : --fiche <ID de travail du sous-agent> requis');
         const r = noterFiche({ agent, id: opts.fiche, genre: opts.genre, texte: texteLibre(0) });
         return ok(`Noté dans ${r.fiche} (${r.notes} note(s)${r.mission ? '' : ' ; mission encore absente : recopie-la avec --genre mission'}).`);
+      }
+      case 'demander': {
+        // Demande d'aide d'un sous-agent à l'orchestrateur, sur SA fiche (la garde vérifie que --fiche est la sienne).
+        if (!opts.fiche) throw new Error('demander : --fiche <ID de travail du sous-agent> requis');
+        const bloque = pos.includes('--bloque');
+        const genre = bloque ? 'bloque' : 'question'; // ancre-mutation:demander-genre
+        const texte = opts.fichier ? texteLibre(0) : pos.filter(x => x !== '--bloque').join(' ');
+        const r = noterFiche({ agent, id: opts.fiche, genre, texte });
+        return ok(`Demande notée (${genre}) dans ${r.fiche} : l'orchestrateur en est prévenu à son prochain événement, et rappelé tant qu'il ne t'a pas répondu. En attendant, continue ce qui ne dépend pas de sa réponse ; si plus rien n'avance, finis ton tour en disant ce que tu attends. Sa réponse t'arrive comme un message.`);
       }
       case 'signaler': {
         // Agent principal seulement (la garde le refuse aux sous-agents, qui signalent dans leur fiche).
@@ -4330,15 +4721,15 @@ module.exports = {
   ajouterDemande, ajouterLigne, classerSansTravail, changerEtat, abandonner, trouverProjetDe,
   lireSession, modifierSession, lierSession, projetDeSession, enregistrerMessage, rappelStop,
   secours, contexteEchecMessage, lireLignesDepuis, suiteTranscript,
-  suivreTache, finirTache, relancerTache, livraisons, tacheParAlias, texteLivraisons, texteFins, texteSuiviEnCours,
-  signalerAgent, texteSignalementsAgents, texteSignalementsEnAttente, lireBoite,
+  suivreTache, finirTache, relancerTache, arreterTache, attendreTache, expirerArrets, delaiArretMs, livraisons, tacheParAlias, texteLivraisons, texteFins, texteSuiviEnCours,
+  signalerAgent, texteSignalementsAgents, texteSignalementsEnAttente, texteQuestionsSansReponse, repondreTache, texteRefusGardes, lireBoite,
   creerFiche, lireFiche, lireIndexFiche, noterFiche, chercher, MISSION_ABSENTE,
   texteConsigneSousAgent, consigneADonner, consigneDansTranscript, texteRepriseSousAgent, texteLectureSeule, compactageDuSousAgent, noterCompactage,
   transcriptDUnSousAgent, idDepuisTranscript,
   extraireMarqueurs, marqueursAjoutes, estFichierPreuve, preuveCommit, preuvesDepuisOutil,
   appliquerPreuves, reconcilier, reconcilierDansHook, texteCommitNu, texteInsistants, texteDeMachine, expediteurMessageAgent, nettoyerTemporaires,
   commitsDeLOutil, commitsDepuisSortie, shasDansSortie, noterCommitsSousAgent, texteCommitsAgents, avertissementsAjout,
-  gardeOutil, texteToucheRacine, commandeViseRacine, appelleCli, commandeLectureOuCli, lectureAmbigue,
+  gardeOutil, texteToucheRacine, commandeViseRacine, appelleCli, appelleCliShell, commandeLectureOuCli, lectureAmbigue,
   commandes, contexteMessage, contexteSession, contexteApresPreuve, composerContexte,
   executerCli,
 };

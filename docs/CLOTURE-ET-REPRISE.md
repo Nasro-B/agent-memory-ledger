@@ -48,6 +48,10 @@ Les appels d'outils servent à retrouver une commande et son résultat, pas à d
 
 Le réconciliateur suit les fichiers de preuve modifiés. Il écrit son curseur et les preuves en attente ensemble, puis n'acquitte une preuve qu'après application. Une interruption entre ces étapes permet sa reprise, sans perte. Les exemples, blocs de code, citations et mentions négatives ne clôturent pas une ligne.
 
+## Registre de vérification d'un gros chantier
+
+Pour un chantier long (vérifier un corpus, trier une liste, intégrer des lots), la liste dit ce qui reste ; elle ne garde pas la méthode, les mesures déjà prises ni ce qu'il ne faut pas refaire. Un registre de vérification, fichier tenu à la main et relu après chaque compactage, le garde. Le plugin ne le lit pas ; le lien se fait par la note des lignes concernées. Un fait n'est écrit qu'à un endroit : l'état d'une ligne vit dans la liste, le registre la cite par son identifiant. Gabarit et règles : [GABARIT-REGISTRE-VERIFICATION.md](GABARIT-REGISTRE-VERIFICATION.md).
+
 ## Rappels et périmètre
 
 - Les injections et `lister --session <ID>` portent sur cette conversation. Les autres missions restent sur disque ; leur existence n'est pas un ordre de les exécuter.

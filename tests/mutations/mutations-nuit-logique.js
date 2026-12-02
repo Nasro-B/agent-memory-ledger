@@ -708,6 +708,34 @@ const REALIGNEMENTS = {
   // brut, avec ses espaces. Test ajouté dans la suite « commande /nuit ».
   'nuit-commande-repondre-reponse': ['reponse: { id, texte: r.entree.reponse, entree: r.entree } };', "reponse: { id, texte: String(args).trim().replace(/^\\S+\\s+\\S+\\s*/, ''), entree: r.entree } };"],
 };
+// Refus adressé à un sous-agent. Deux lignes visées ont changé (réalignement), puis les mutations neuves.
+Object.assign(REALIGNEMENTS, {
+  'nuit-refus-garde-boite-vide': ["'note-la dans le fichier contexte pour son réveil'}.` : '';", "'note-la dans le fichier contexte pour son réveil'}.` : ' Aucune boîte.';"],
+  'nuit-refus-garde-raison-brute': ['const alternative = alternativePourGarde(raison, pourSousAgent);', 'const alternative = alternativePourGarde(motif, pourSousAgent);'],
+});
+MUTATIONS.push(...[
+  ["sa-consigne-separee","  if (i < 0) return verdictGarde(sortie);\n","  return verdictGarde(sortie);\n"],
+  ["sa-consigne-motif","permissionDecisionReason: complet.slice(0, i) } });","permissionDecisionReason: complet } });"],
+  ["sa-consigne-rendue","return analyse === null ? null : { ...analyse, consigne: nettoyer(complet.slice(i + 3), LARGEUR_CONSIGNE) };","return analyse;"],
+  ["sa-largeur-consigne-plus","const LARGEUR_CONSIGNE = 900;","const LARGEUR_CONSIGNE = 901;"],
+  ["sa-largeur-consigne-moins","const LARGEUR_CONSIGNE = 900;","const LARGEUR_CONSIGNE = 899;"],
+  ["sa-repere","const REPERE_CONSIGNE = ' | CONSIGNE SOUS-AGENT : ';","const REPERE_CONSIGNE = ' | CONSIGNE : ';"],
+  ["sa-repli-texte","const CONSIGNE_DE_REPLI = 'Continue ta mission et dis ce refus dans ton rapport.';","const CONSIGNE_DE_REPLI = 'Continue.';"],
+  ["sa-seul-true","const pourSousAgent = sousAgent === true;","const pourSousAgent = Boolean(sousAgent);"],
+  ["sa-voie-appel","const alternative = alternativePourGarde(raison, pourSousAgent);","const alternative = alternativePourGarde(raison);"],
+  ["sa-suite-aucune","const suite = pourSousAgent ? ` ${nettoyer(consigne, LARGEUR_CONSIGNE) || CONSIGNE_DE_REPLI}` : '';","const suite = '';"],
+  ["sa-suite-consigne","nettoyer(consigne, LARGEUR_CONSIGNE) || CONSIGNE_DE_REPLI","CONSIGNE_DE_REPLI"],
+  ["sa-bloc-propre","  if (pourSousAgent) return `NUIT : le garde de sécurité refuse cette commande (${motif}). ${alternative}` + suite;\n",""],
+  ["sa-ask-suite","${boite}` + suite;","${boite}`;"],
+  ["sa-note-boite","${pourSousAgent ? 'dis-le dans ton rapport' : 'note-la dans le fichier contexte pour son réveil'}","note-la dans le fichier contexte pour son réveil"],
+  ["sa-alt-voie","(sousAgent === true && pourSousAgent) || alternative","alternative"],
+  ["sa-alt-voie-seul-true","(sousAgent === true && pourSousAgent) || alternative","(sousAgent && pourSousAgent) || alternative"],
+  ["sa-alt-generale","  if (sousAgent === true && trouvees.length === 0) return ALTERNATIVE_GENERALE_SOUS_AGENT;\n",""],
+  ["sa-alt-generale-seul-true","if (sousAgent === true && trouvees.length === 0)","if (sousAgent && trouvees.length === 0)"],
+  ["sa-alt-suppression-texte","'Ne supprime pas en récursif depuis le shell : laisse le dossier en place.'","'Ne supprime pas.'"],
+  ["sa-alt-checklist-texte","sans action possible, ne committe pas.","sans action possible, continue."],
+  ["sa-alt-generale-texte","s'il n'y en a pas, laisse cette étape.","s'il n'y en a pas, continue."],
+].map(([nom, de, vers]) => ({ nom: `nuit-${nom}`, suite: 'refus d un sous-agent pendant la nuit', de, vers })));
 for (const mutation of MUTATIONS) {
   const cible = REALIGNEMENTS[mutation.nom];
   if (cible) [mutation.de, mutation.vers] = cible;

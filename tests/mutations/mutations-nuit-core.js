@@ -222,10 +222,10 @@ const NOUVELLE = 'resultats.push({ id: r.entree.id, cause: undefined, nouvelle: 
 const RENDU = 'return { resultats: resultats.map(r => ({ id: r.id, cause: r.cause })), enAttente: logique.enAttente(boite).length, lot };';
 const PANNE = "  } catch (e) {\n    return toutes(e instanceof VerrouOccupe ? 'verrou' : 'ecriture');\n  }\n}";
 const ASK = "  if (analyse.genre === 'ask') {\n    const empreinte";
-const TEXTE_GARDE = 'texteRefusGarde({ genre: analyse.genre, raison: analyse.raison, id, cause }) };';
+const TEXTE_GARDE = 'texteRefusGarde({ genre: analyse.genre, raison: analyse.raison, id, cause, sousAgent, consigne: analyse.consigne }) };';
 const MESURE = 'return { evalue, lignes: lignesDe(agent), pause: evalue && regulateur.lirePolitique().pause, quotaCritique: evalue && quotaCritique({ agent, chemin, maintenant }) };';
 const DECISION = 'logique.decisionContinuation({ etat, reason, lignes: m.lignes, session, pause: m.pause, quotaCritique: m.quotaCritique });';
-const REFUS_COMMANDE = 'return refuserGarde({ ...ctx, sortie: executerGarde(entree, ctx.agent), commande, attestees: entree.autorisees });';
+const REFUS_COMMANDE = 'return refuserGarde({ ...ctx, sortie: executerGarde(entree, ctx.agent), commande, attestees: entree.autorisees, sousAgent: idSousAgent(entree) !== undefined });';
 const REALIGNEMENTS = {
   // commande : l'analyse est maintenant rejouée sous le verrou, les écritures sont une liste filtrée
   'ncore-commande-erreur': ['    if (r.erreur) return { r, ecritures: [] };\n', ''],
@@ -269,7 +269,7 @@ const REALIGNEMENTS = {
   'ncore-garde-ask-toujours': [ASK, ASK.replace("analyse.genre === 'ask'", 'true')],
   'ncore-garde-type': ["mettreEnBoite([{ agent, session, type: 'action', ...logique.actionDeGarde(", "mettreEnBoite([{ agent, session, type: 'question', ...logique.actionDeGarde("],
   'ncore-garde-instant': ['...logique.actionDeGarde({ commande, raison: analyse.raison }), empreinte, maintenant }]).resultats[0]);', '...logique.actionDeGarde({ commande, raison: analyse.raison }), empreinte, maintenant: Date.now() }]).resultats[0]);'],
-  'ncore-garde-retour-id': ['raison: analyse.raison, id, cause }) };', 'raison: analyse.raison, cause }) };'],
+  'ncore-garde-retour-id': ['raison: analyse.raison, id, cause, sousAgent,', 'raison: analyse.raison, cause, sousAgent,'],
   'ncore-garde-retour-raison': [TEXTE_GARDE, TEXTE_GARDE.replace('raison: analyse.raison', 'raison: undefined')],
   'ncore-garde-retour-genre-texte': [TEXTE_GARDE, TEXTE_GARDE.replace('genre: analyse.genre', "genre: 'bloc'")],
   // enchaînement : les mesures lentes sont prises avant le verrou, la décision et son écriture sous lui
@@ -291,6 +291,33 @@ const REALIGNEMENTS = {
   'ncore-hook-refus-sortie': [REFUS_COMMANDE, REFUS_COMMANDE.replace('sortie: executerGarde(entree, ctx.agent)', 'sortie: null')],
   'ncore-hook-refus-commande-transmise': [REFUS_COMMANDE, REFUS_COMMANDE.replace(', commande, attestees', ', attestees')],
 };
+// Un verrou jugé abandonné ne se retire que s'il est encore celui qu'on a lu.
+MUTATIONS.push(...[
+  ["verrou-sans-relecture","if (fs.readFileSync(chemin, 'utf8') === vu) fs.unlinkSync(chemin);","fs.unlinkSync(chemin);"],
+  ["verrou-lecture-perdue","try { vu = fs.readFileSync(chemin, 'utf8'); }","try { vu = ''; }"],
+  ["verrou-retrait-omis","      retirerAbandonne(chemin, vu);\n",""],
+  ["verrou-reprise-non-exclusive","fs.writeFileSync(reprise, String(process.pid), { flag: 'wx' });","fs.writeFileSync(reprise, String(process.pid));"],
+  ["verrou-reprise-vieille-gardee","fs.statSync(reprise).mtimeMs >= VERROU_ILLISIBLE_PERIME_MS","fs.statSync(reprise).mtimeMs >= 1e15"],
+  ["verrou-reprise-recente-prise","fs.statSync(reprise).mtimeMs >= VERROU_ILLISIBLE_PERIME_MS","fs.statSync(reprise).mtimeMs >= 0"],
+  ["verrou-reprise-laissee","    try { fs.unlinkSync(reprise); } catch (_) { /* déjà retiré */ }\n",""],
+  // La libération ne supprime que le verrou pris.
+  ["verrou-liberation-aveugle","    try { if (fs.readFileSync(chemin, 'utf8') === jeton) fs.unlinkSync(chemin); } catch (_) { /* déjà retiré */ }\n","    try { fs.unlinkSync(chemin); } catch (_) { /* déjà retiré */ }\n"],
+  ["verrou-liberation-omise","    try { if (fs.readFileSync(chemin, 'utf8') === jeton) fs.unlinkSync(chemin); } catch (_) { /* déjà retiré */ }\n",""],
+  ["verrou-jeton-perdu","try { fs.writeFileSync(chemin, contenu, { flag: 'wx' }); return contenu; }","try { fs.writeFileSync(chemin, contenu, { flag: 'wx' }); return true; }"],
+].map(([nom, de, vers]) => ({ nom: `ncore-${nom}`, suite: 'verrou abandonné', de, vers })));
+// L'événement donné au garde porte en plus l'identifiant d'un sous-agent (cinq mutations réalignées).
+for (const mutation of MUTATIONS) {
+  if (!/^ncore-hook-garde-(evenement|outil|entree|cwd|session)$/.test(mutation.nom)) continue;
+  for (const cle of ['de', 'vers']) mutation[cle] = mutation[cle].replace(/ \}\)$/, ', agent_id: idSousAgent(entree) })');
+}
+MUTATIONS.push(...[
+  ["sa-id-type","(typeof entree.agent_id === 'string' && entree.agent_id !== '' ? entree.agent_id : undefined)","(entree.agent_id ? entree.agent_id : undefined)"],
+  ["sa-id-vide","typeof entree.agent_id === 'string' && entree.agent_id !== ''","typeof entree.agent_id === 'string'"],
+  ["sa-id-transmis",", agent_id: idSousAgent(entree) })"," })"],
+  ["sa-id-dit",", sousAgent: idSousAgent(entree) !== undefined });"," });"],
+  ["sa-texte-sous-agent","id, cause, sousAgent, consigne: analyse.consigne }) };","id, cause, consigne: analyse.consigne }) };"],
+  ["sa-texte-consigne","sousAgent, consigne: analyse.consigne }) };","sousAgent }) };"],
+].map(([nom, de, vers]) => ({ nom: `ncore-${nom}`, suite: 'sous-agent', de, vers })));
 for (const mutation of MUTATIONS) {
   const cible = REALIGNEMENTS[mutation.nom];
   if (cible) [mutation.de, mutation.vers] = cible;
@@ -324,7 +351,7 @@ executer({
     m('livraison-nuit-active', 'réglages pendant une nuit active', "const finie = !actif && e.type === 'action'", "const finie = e.type === 'action'"),
     // Les noms d'agents du dépôt (deepseek_H) : convertis en clé d'état, lus sous les deux formes dans la liste de travail, donnés à la garde.
     m('cle-question', 'agents du dépôt', 'function refuserQuestion({ agent, session, entreeOutil, maintenant = Date.now() }) {\n  agent = cleDe(agent);', 'function refuserQuestion({ agent, session, entreeOutil, maintenant = Date.now() }) {'),
-    m('cle-garde', 'agents du dépôt', 'function refuserGarde({ agent, session, sortie, commande, attestees, maintenant = Date.now() }) {\n  agent = cleDe(agent);', 'function refuserGarde({ agent, session, sortie, commande, attestees, maintenant = Date.now() }) {'),
+    m('cle-garde', 'agents du dépôt', 'function refuserGarde({ agent, session, sortie, commande, attestees, sousAgent, maintenant = Date.now() }) {\n  agent = cleDe(agent);', 'function refuserGarde({ agent, session, sortie, commande, attestees, sousAgent, maintenant = Date.now() }) {'),
     m('cle-livraisons', 'agents du dépôt', 'function reponsesALivrer({ agent, session, depuis, maintenant = Date.now() }) {\n  agent = cleDe(agent);', 'function reponsesALivrer({ agent, session, depuis, maintenant = Date.now() }) {'),
     m('cle-empreinte', 'agents du dépôt', 'JSON.stringify([cleDe(agent), session, commande])', 'JSON.stringify([agent, session, commande])'),
     m('cle-sans-agent', 'agents du dépôt', 'const cleDe = agent => cleAgent(agent) ?? agent;', 'const cleDe = agent => agent;'),

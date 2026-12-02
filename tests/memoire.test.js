@@ -729,7 +729,7 @@ test('mutation : verrou, reprise, verrou périmé, doublons, 25 entrées, éditi
   const mutations = [
     ['verrou-memoire', path.join('lib', 'memoire.js'), '  return (() => { reprendre(); return fn(); })(); // MUTATION : pas de verrou', /not ok \d+ - mémoire : un verrou tenu/],
     ['transaction-reprise', path.join('lib', 'memoire.js'), '      for (const [r, c] of ecritures) transaction.ecrireAtomique(path.join(config.maison(), r), c); // MUTATION : écritures sans journal de reprise', /not ok \d+ - mémoire : journal et résumé en une transaction/],
-    ['verrou-perime', path.join('lib', 'transaction.js'), '          // MUTATION : verrou d\'un processus mort jamais retiré', /not ok \d+ - mémoire : un verrou tenu/],
+    ['verrou-perime', path.join('lib', 'transaction.js'), "    jeton = (() => { try { fs.closeSync(fs.openSync(verrou, 'wx')); return 'x'; } catch (e) { if (e.code === 'EEXIST') return null; throw e; } })(); // MUTATION : verrou d'un processus mort jamais retiré", /not ok \d+ - mémoire : un verrou tenu/],
     ['checkpoint-doublon', path.join('memoire', 'checkpoint.js'), '  memoire.ajouterAuJournal(projet, AGENT, entree); // MUTATION : point de contrôle en double', /not ok \d+ - point de contrôle et état avant compactage/],
     ['precompact-doublon', path.join('memoire', 'avant-compactage.js'), '  memoire.ajouterAuJournal(projet, AGENT, entree); // MUTATION : état avant compactage en double', /not ok \d+ - point de contrôle et état avant compactage/],
     ['demarrage-entrees', path.join('memoire', 'demarrage.js'), "      const lignes = fs.readFileSync(path.join(c.history, f), 'utf8').split(/\\r?\\n/).filter(l => l.trim()).slice(0, 25).join('\\n'); // MUTATION : 25 premières lignes", /not ok \d+ - démarrage : les 25/],

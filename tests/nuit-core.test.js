@@ -10,7 +10,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { test, describe, beforeEach } = require('node:test');
+const { test, describe, beforeEach, afterEach } = require('node:test');
 
 const { ecrireEtatLedger } = require('./lib/cockpit-fixtures.js');
 
@@ -825,6 +825,26 @@ describe('opérations des hooks (entrée et sortie JSON)', () => {
     assert.deepEqual(lire('nuit.json').refus, { question: 0, garde: 1, action: 0 });
   });
 
+  test('garde : l identifiant d un sous-agent est transmis à la garde, et le refus lui est adressé', () => {
+    ouvrirNuit();
+    const entreeDuGarde = fauxGarde(blocGarde('DANGER: git reset --hard detecte | CONSIGNE SOUS-AGENT : continue ta mission.'), { code: 2 });
+    const r = hook('garde', { ...bash('git reset --hard'), agent_id: 'a1111111111111111' });
+    assert.deepEqual(entreeDuGarde(), { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'git reset --hard' }, cwd: 'C:/x', session_id: 'S1', agent_id: 'a1111111111111111' });
+    assert.equal(r.refuser, true);
+    assert.ok(r.texte.endsWith('CONSIGNE SOUS-AGENT : continue ta mission.'), r.texte);
+    assert.ok(!r.texte.includes('change de voie'), r.texte);
+  });
+
+  test('garde : un identifiant de sous-agent vide ou qui n est pas un texte vaut l agent principal', () => {
+    ouvrirNuit();
+    const entreeDuGarde = fauxGarde(blocGarde('DANGER: x'));
+    for (const agent_id of ['', 5, null, ['a1'], {}]) {
+      const r = hook('garde', { ...bash('ls'), agent_id });
+      assert.equal(Object.hasOwn(entreeDuGarde(), 'agent_id'), false, JSON.stringify(agent_id));
+      assert.ok(r.texte.includes('change de voie'), r.texte);
+    }
+  });
+
   test('garde : la commande vient de command, de cmd, de script ou de input, dans cet ordre', () => {
     ouvrirNuit();
     fauxGarde(demandeGarde(RAISON_PUSH));
@@ -1505,5 +1525,108 @@ describe('question refusée : détails gardés en boîte', () => {
     assert.ok(longue.length > 240);
     core.refuserQuestion({ ...ctx(), entreeOutil: { questions: [{ question: longue }] } });
     assert.equal(core.lireBoite().entrees[2].details, `Question entière : ${longue}`);
+  });
+});
+
+describe('verrou abandonné : le retrait ne vole jamais un verrou neuf', () => {
+  const verrouDeNuit = () => fichier('nuit.verrou');
+  const MORT = 999999;
+  const abandonne = () => fs.writeFileSync(verrouDeNuit(), JSON.stringify({ pid: MORT, ts: Date.now() }));
+  // process.kill remplacé le temps d'un appel : le détenteur lu est mort, et « pendant » ce contrôle un autre fait quelque chose.
+  function pendantLeControle(action, corps) {
+    const vrai = process.kill;
+    let fait = false;
+    process.kill = (pid, signal) => {
+      if (pid !== MORT) return vrai.call(process, pid, signal);
+      if (!fait) { fait = true; action(); }
+      throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' });
+    };
+    process.env.NUIT_VERROU_DELAI_MS = '200';
+    try { return corps(); } finally { process.kill = vrai; delete process.env.NUIT_VERROU_DELAI_MS; }
+  }
+
+  test('un verrou pris par un autre entre sa lecture et son retrait n est pas supprimé', () => {
+    ouvrirNuit();
+    abandonne();
+    const neuf = JSON.stringify({ pid: process.pid, ts: Date.now() });
+    const r = pendantLeControle(() => fs.writeFileSync(verrouDeNuit(), neuf), () => core.executerHook('activite', ctx()));
+    assert.deepEqual(r, { erreur: 'fichiers de la nuit occupés depuis plus de 200 ms' });
+    assert.equal(fs.readFileSync(verrouDeNuit(), 'utf8'), neuf, 'le verrou neuf est intact');
+  });
+
+  test('un verrou réellement abandonné est repris, et rien ne reste derrière', () => {
+    ouvrirNuit();
+    abandonne();
+    const r = pendantLeControle(() => {}, () => core.executerHook('activite', ctx()));
+    assert.equal(r.reveil, true);
+    assert.equal(fs.existsSync(verrouDeNuit()), false);
+    assert.equal(fs.existsSync(`${verrouDeNuit()}.reprise`), false);
+  });
+
+  test('pendant qu un autre retire le verrou abandonné, personne d autre n y touche', () => {
+    ouvrirNuit();
+    abandonne();
+    const avant = fs.readFileSync(verrouDeNuit(), 'utf8');
+    fs.writeFileSync(`${verrouDeNuit()}.reprise`, '1');
+    const r = pendantLeControle(() => {}, () => core.executerHook('activite', ctx()));
+    assert.deepEqual(r, { erreur: 'fichiers de la nuit occupés depuis plus de 200 ms' });
+    assert.equal(fs.readFileSync(verrouDeNuit(), 'utf8'), avant);
+    assert.equal(fs.existsSync(`${verrouDeNuit()}.reprise`), true, 'le retrait en cours d un autre n est pas interrompu');
+  });
+
+  test('un retrait laissé en plan par un processus mort ne bloque pas pour toujours', () => {
+    ouvrirNuit();
+    abandonne();
+    const reprise = `${verrouDeNuit()}.reprise`;
+    fs.writeFileSync(reprise, '1');
+    const vieux = new Date(Date.now() - 60 * 1000);
+    fs.utimesSync(reprise, vieux, vieux);
+    const r = pendantLeControle(() => {}, () => core.executerHook('activite', ctx()));
+    assert.equal(r.reveil, true);
+    assert.equal(fs.existsSync(reprise), false);
+  });
+
+  test('la libération ne supprime pas le verrou d un autre détenteur', () => {
+    ouvrirNuit();
+    const autre = JSON.stringify({ pid: 4242, ts: Date.now() });
+    const vrai = fs.renameSync;
+    let fait = false;
+    // L'écriture de l'état est dans la section : un autre détenteur prend le verrou à ce moment-là.
+    fs.renameSync = function (a, b, ...x) { if (!fait && String(b).endsWith('nuit.json')) { fait = true; fs.writeFileSync(verrouDeNuit(), autre); } return vrai.call(this, a, b, ...x); };
+    try { core.executerHook('activite', ctx({ maintenant: T0 + 5 * MIN })); } finally { fs.renameSync = vrai; }
+    assert.equal(fait, true, 'la section a bien écrit l état');
+    assert.equal(fs.readFileSync(verrouDeNuit(), 'utf8'), autre);
+  });
+
+  test('une section normale rend son verrou', () => {
+    ouvrirNuit();
+    core.executerHook('activite', ctx({ maintenant: T0 + 5 * MIN }));
+    assert.equal(fs.existsSync(verrouDeNuit()), false);
+  });
+});
+
+describe('sous-agent refusé pendant la nuit, avec la vraie garde de sécurité', () => {
+  // Commande construite par morceaux : elle n'est jamais exécutée, la garde ne fait que la lire.
+  const RECURSIF = ['r' + 'm', '-' + 'r' + 'f', 'dossier-d-essai'].join(' ');
+  const appel = extra => core.executerHook('garde', { ...ctx(), tool_name: 'Bash', tool_input: { command: RECURSIF }, cwd: RUN, ...extra });
+  const traces = () => {
+    const f = path.join(process.env.CONTEXT_LEDGER_DIR, '.refus-gardes', 'S1.jsonl');
+    return fs.existsSync(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').map(l => JSON.parse(l)) : [];
+  };
+  beforeEach(() => { process.env.NUIT_GARDE = path.join(__dirname, '..', 'scripts', 'gardes', 'securite.js'); ouvrirNuit(); });
+  afterEach(() => { delete process.env.NUIT_GARDE; });
+
+  test('le sous-agent reçoit la consigne et sa trace est écrite pour l agent principal', () => {
+    const r = appel({ agent_id: 'a1111111111111111' });
+    assert.equal(r.refuser, true);
+    assert.match(r.texte, /laisse le dossier en place\. CONSIGNE SOUS-AGENT : .*dis ce refus dans ton rapport\.$/);
+    assert.deepEqual(traces().map(t => [t.agent_id, t.regles, t.outil]), [['a1111111111111111', ['rm-recursif-force'], 'Bash']]);
+  });
+
+  test('l agent principal garde son texte et ne laisse aucune trace', () => {
+    const r = appel({});
+    assert.equal(r.refuser, true);
+    assert.match(r.texte, /change de voie\. .*passe à une autre ligne ouverte\.$/);
+    assert.deepEqual(traces(), []);
   });
 });

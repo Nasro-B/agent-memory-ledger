@@ -59,24 +59,41 @@ function pidVivant(pid) {
   try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
 }
 
-// Un essai : vrai si le verrou est pris. Un verrou laissé par un processus mort, ou trop vieux, est repris. Un verrou au contenu encore
-// illisible (son détenteur est en train de l'écrire) n'est repris que s'il est vieux : le lire trop tôt ne doit pas le voler.
+// Un verrou jugé abandonné n'est retiré que s'il est ENCORE celui qu'on a lu : son détenteur peut l'avoir rendu, et un autre en avoir créé
+// un neuf, entre la lecture et ici (constaté sur douze écritures simultanées : des questions écrasées sous les mêmes
+// numéros). Un seul retrait à la fois (fichier .reprise), pour que personne ne change le verrou entre notre relecture et notre retrait.
+function retirerAbandonne(chemin, vu) {
+  const reprise = `${chemin}.reprise`;
+  try { fs.writeFileSync(reprise, String(process.pid), { flag: 'wx' }); } catch (_) {
+    try { if (Date.now() - fs.statSync(reprise).mtimeMs >= VERROU_ILLISIBLE_PERIME_MS) fs.unlinkSync(reprise); } catch (__) { /* parti entre-temps */ }
+    return;
+  }
+  try { if (fs.readFileSync(chemin, 'utf8') === vu) fs.unlinkSync(chemin); } catch (_) { /* rendu entre-temps */ } finally {
+    try { fs.unlinkSync(reprise); } catch (_) { /* déjà retiré */ }
+  }
+}
+
+// Un essai : rend le contenu écrit (le jeton du verrou) quand il est pris, null sinon. Un verrou laissé par un processus mort, ou trop
+// vieux, est repris. Un verrou au contenu encore illisible (son détenteur est en train de l'écrire) n'est repris que s'il est vieux : le
+// lire trop tôt ne doit pas le voler.
 function prendreVerrou(chemin) {
   const contenu = JSON.stringify({ pid: process.pid, ts: Date.now() });
   fs.mkdirSync(path.dirname(chemin), { recursive: true });
   for (let essai = 0; essai < 2; essai++) {
-    try { fs.writeFileSync(chemin, contenu, { flag: 'wx' }); return true; } catch (e) {
-      if (['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) return false; // Windows : fichier en cours de suppression par son détenteur
+    try { fs.writeFileSync(chemin, contenu, { flag: 'wx' }); return contenu; } catch (e) {
+      if (['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) return null; // Windows : fichier en cours de suppression par son détenteur
       if (e.code !== 'EEXIST') throw e;
+      let vu;
+      try { vu = fs.readFileSync(chemin, 'utf8'); } catch (_) { continue; } // rendu entre-temps : nouvel essai
       const v = cockpit.lireJson(chemin, null);
       let age;
       try { age = Date.now() - fs.statSync(chemin).mtimeMs; } catch (_) { continue; } // rendu entre-temps : nouvel essai
       const tenu = v && Number.isFinite(v.ts) ? Date.now() - v.ts < VERROU_PERIME_MS && pidVivant(v.pid) : age < VERROU_ILLISIBLE_PERIME_MS;
-      if (tenu) return false;
-      try { fs.unlinkSync(chemin); } catch (_) { /* repris entre-temps par un autre */ }
+      if (tenu) return null;
+      retirerAbandonne(chemin, vu);
     }
   }
-  return false;
+  return null;
 }
 
 // Exécute fn en tenant le verrou de la nuit ; lève VerrouOccupe s'il n'a pas pu être pris dans le délai. Réentrant dans le processus.
@@ -86,14 +103,16 @@ function sousVerrou(fn) {
   const chemin = fichierVerrou();
   const delai = Number(process.env.NUIT_VERROU_DELAI_MS) || DELAI_VERROU_MS;
   const limite = Date.now() + delai;
-  while (!prendreVerrou(chemin)) {
+  let jeton;
+  while ((jeton = prendreVerrou(chemin)) === null) {
     if (Date.now() >= limite) throw new VerrouOccupe(`fichiers de la nuit occupés depuis plus de ${delai} ms`);
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, PAS_VERROU_MS);
   }
   verrouTenu++;
   try { return fn(); } finally {
     verrouTenu--;
-    try { fs.unlinkSync(chemin); } catch (_) { /* déjà retiré */ }
+    // Rendu seulement s'il est encore le nôtre : l'arrivée d'un autre détenteur n'est pas défaite par notre fin.
+    try { if (fs.readFileSync(chemin, 'utf8') === jeton) fs.unlinkSync(chemin); } catch (_) { /* déjà retiré */ }
   }
 }
 
@@ -358,7 +377,7 @@ function refuserQuestion({ agent, session, entreeOutil, maintenant = Date.now() 
 // Une commande que l'utilisateur a autorisée dans la boîte (voir logique.autorisationValable ; attestees vient de l'adaptateur) rend, une seule fois,
 // { refuser: false, autorisee: <numéro> } : la nuit ne la refuse plus, le garde de sécurité lui-même garde son dernier mot ensuite.
 // Seul le genre ask est concerné : un refus ferme du garde (genre bloc) n'est JAMAIS levé par la boîte.
-function refuserGarde({ agent, session, sortie, commande, attestees, maintenant = Date.now() }) {
+function refuserGarde({ agent, session, sortie, commande, attestees, sousAgent, maintenant = Date.now() }) {
   agent = cleDe(agent);
   const analyse = logique.analyserSortieGarde(sortie);
   if (analyse === null || !nuitActive({ agent, session, maintenant })) return { refuser: false };
@@ -371,7 +390,7 @@ function refuserGarde({ agent, session, sortie, commande, attestees, maintenant 
     ({ id, cause } = mettreEnBoite([{ agent, session, type: 'action', ...logique.actionDeGarde({ commande, raison: analyse.raison }), empreinte, maintenant }]).resultats[0]);
   }
   compter(analyse.genre === 'ask' ? 'action' : 'garde');
-  return { refuser: true, genre: analyse.genre, id, texte: logique.texteRefusGarde({ genre: analyse.genre, raison: analyse.raison, id, cause }) };
+  return { refuser: true, genre: analyse.genre, id, texte: logique.texteRefusGarde({ genre: analyse.genre, raison: analyse.raison, id, cause, sousAgent, consigne: analyse.consigne }) };
 }
 
 // Le quota de cet agent est-il au seuil critique ? Codex : le rollout du fil (chemin), sinon la dernière mesure gardée ; Claude : sa
@@ -414,12 +433,16 @@ function commandeDe(entreeOutil) {
 // Le nom que la garde attend après --agent : celui que le dépôt connaît (claude, codex, deepseek_H), retrouvé depuis la clé d'état.
 const agentDeLaGarde = agent => AGENTS.find(a => cleAgent(a) === cleDe(agent));
 
+// L'identifiant du sous-agent qui lance la commande, ou undefined pour la conversation principale.
+const idSousAgent = entree => (typeof entree.agent_id === 'string' && entree.agent_id !== '' ? entree.agent_id : undefined);
+
 // Ce que dit la garde de sécurité de cet appel d'outil (sa sortie JSON), ou null si elle est introuvable, trop lente, plantée ou muette.
 // Son verdict dépend de l'agent (Claude Code : demande d'accord ; les autres : refus sauf ordre de l'utilisateur) : il lui est donné.
+// Elle reçoit l'identifiant d'un sous-agent : elle peut alors lui ajouter une consigne.
 function executerGarde(entree, agent) {
   const nom = agentDeLaGarde(agent);
   const r = spawnSync(process.execPath, [process.env.NUIT_GARDE || path.join(__dirname, '..', 'gardes', 'securite.js'), ...(nom === undefined ? [] : ['--agent', nom])], {
-    input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: entree.tool_name, tool_input: entree.tool_input, cwd: entree.cwd, session_id: entree.session }),
+    input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: entree.tool_name, tool_input: entree.tool_input, cwd: entree.cwd, session_id: entree.session, agent_id: idSousAgent(entree) }),
     encoding: 'utf8',
     timeout: Number(process.env.NUIT_GARDE_DELAI_MS) || DELAI_GARDE_MS,
     windowsHide: true,
@@ -432,11 +455,12 @@ function executerGarde(entree, agent) {
 function refuserCommande(ctx, entree) {
   const commande = commandeDe(entree.tool_input);
   if (commande === null || !nuitActive(ctx)) return { refuser: false };
-  return refuserGarde({ ...ctx, sortie: executerGarde(entree, ctx.agent), commande, attestees: entree.autorisees });
+  return refuserGarde({ ...ctx, sortie: executerGarde(entree, ctx.agent), commande, attestees: entree.autorisees, sousAgent: idSousAgent(entree) !== undefined });
 }
 
 // Les opérations que les hooks demandent au noyau, en JSON (adaptateur de Claude Code : `cockpit.js nuit-hook <opération>` ; Codex : appel direct).
-// question : { agent, session, tool_input } ; garde : { agent, session, tool_name, tool_input, cwd, autorisees? } (autorisees : [{ id, empreinte }],
+// question : { agent, session, tool_input } ; garde : { agent, session, tool_name, tool_input, cwd, agent_id?, autorisees? } (agent_id : le
+// sous-agent qui lance la commande ; autorisees : [{ id, empreinte }],
 // les autorisations que l'utilisateur a données lui-même dans l'adaptateur, gardées dans la mémoire du moteur) ; continuer : { agent, session, reason, chemin? } ;
 // activite : { agent, session } ; commande : { agent, session, args } (la commande /nuit, rend { message, effet, reponse?, prompt? } ou { erreur }).
 // `maintenant` (ms) est facultatif. Une entrée invalide ou une panne rend { erreur } : le hook laisse passer.

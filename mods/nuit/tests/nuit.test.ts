@@ -67,6 +67,7 @@ function monde(on: On, init: { nuit?: string | null; boite?: string | null; sess
     ouverts: [] as string[],
     titres: [] as string[],
     executees: [] as string[],
+    resultat: null as unknown,
     commandes: [] as { name: string; description: string; argumentHint?: string }[],
     lectures: [] as string[],
   }
@@ -118,7 +119,7 @@ function monde(on: On, init: { nuit?: string | null; boite?: string | null; sess
   on('ui.render', () => ({ type: 'Box', props: {}, children: [] }))
   on('tool.call', (_$, e) => {
     etat.executees.push(e.tool)
-    return { result: { stdout: 'ok', stderr: '', interrupted: false }, text: 'ok' } as never
+    return (etat.resultat ?? { result: { stdout: 'ok', stderr: '', interrupted: false }, text: 'ok' }) as never
   })
   // Le bas de la chaîne marque sa réponse : un hook qui ne l'appelle pas (ou en perd le résultat) ne rend pas cette réponse.
   on('turn.complete', (_$, e) => ({ text: `${e.answer} [bas de chaîne]` }))
@@ -310,6 +311,15 @@ describe('arrêt de garde transformé en refus', () => {
     })
   }
 
+  for (const tool of ['Bash', 'PowerShell'] as const) {
+    test(`${tool} : la commande d un sous-agent est confiée au noyau avec son identifiant`, async ($, on) => {
+      const { etat } = monde(on, { nuit: etatActif() })
+      etat.reponses.garde = { refuser: true, genre: 'bloc', texte: 'refus adressé au sous-agent' }
+      expect((await shell($, tool, 'ls', { agentId: 'sous-agent-1' })).deny).toBe('refus adressé au sous-agent')
+      expect(etat.appels[0]?.entree).toEqual({ agent: 'claude', session: 'S1', tool_name: tool, tool_input: { command: 'ls' }, agent_id: 'sous-agent-1' })
+    })
+  }
+
   test('un noyau en panne ou en erreur ne bloque jamais une commande', async ($, on) => {
     const { etat } = monde(on, { nuit: etatActif() })
     etat.panne = true
@@ -328,6 +338,101 @@ describe('arrêt de garde transformé en refus', () => {
     }
     await shell($, 'Bash', 'git push')
     expect(etat.statuts.at(-1)).toBe('Nuit active depuis 10 min : 3/60 enchaînements, 1 à décider')
+  })
+})
+
+describe('réponse de l\'utilisateur à un questionnaire', () => {
+  const TOAST = 'Nuit terminée : le récap est dans le panneau Nuit (/nuit recap).'
+  const reponse = (extra: object = {}, autour: object = {}) => ({ result: { questions: QUESTIONS, answers: { 'Quel nom pour le mod ?': 'Nuit' }, ...extra }, text: 'répondu', ...autour })
+  const posee = async ($: Engine) => (await question($)) as unknown as { context?: string[]; text?: string; deny?: string }
+
+  test('une réponse date l activité de l\'utilisateur auprès du noyau, et son résultat passe tel quel', async ($, on) => {
+    const { etat } = monde(on, { nuit: etatInactif() })
+    etat.resultat = reponse()
+    etat.reponses.activite = { reveil: false }
+    const r = await posee($)
+    expect(etat.appels).toEqual([{ argv: ['node', CLI, 'nuit-hook', 'activite'], operation: 'activite', entree: { agent: 'claude', session: 'S1' }, delai: 20_000 }])
+    expect(r.text).toBe('répondu')
+    expect(r.context).toBeUndefined()
+    expect(etat.toasts).toEqual([])
+    expect(etat.ouverts).toEqual([])
+  })
+
+  test('une nuit commencée pendant l attente prend fin : annonce, panneau, et récap donné au modèle avec la réponse', async ($, on) => {
+    const { etat } = monde(on, { nuit: etatInactif() })
+    etat.resultat = reponse({}, { context: ['contexte d un autre plugin'] })
+    etat.reponses.activite = { reveil: true, recap: 'NUIT : récap.' }
+    const r = await posee($)
+    expect(r.context).toEqual(['contexte d un autre plugin', 'NUIT : récap.'])
+    expect(r.text).toBe('répondu')
+    expect(etat.toasts).toEqual([TOAST])
+    expect(etat.ouverts).toEqual(['nuit'])
+    expect(etat.titres).toEqual(['Nuit'])
+  })
+
+  test('un réveil sans autre contexte donne le seul récap', async ($, on) => {
+    const { etat } = monde(on, { nuit: etatInactif() })
+    etat.resultat = reponse()
+    etat.reponses.activite = { reveil: true, recap: 'NUIT : récap.' }
+    expect((await posee($)).context).toEqual(['NUIT : récap.'])
+  })
+
+  test('une réponse écrite librement compte aussi', async ($, on) => {
+    const { etat, compter } = monde(on, { nuit: etatInactif() })
+    etat.resultat = reponse({ answers: {}, response: 'plutôt demain' })
+    await posee($)
+    expect(compter('activite')).toBe(1)
+  })
+
+  test('une réponse rendue toute seule, vide, en erreur ou absente ne prouve pas la présence de l\'utilisateur', async ($, on) => {
+    const { etat, compter } = monde(on, { nuit: etatInactif() })
+    etat.reponses.activite = { reveil: true, recap: 'NUIT : récap.' }
+    for (const resultat of [
+      reponse({ afkTimeoutMs: 60_000 }),
+      reponse({ afkTimeoutMs: 0 }),
+      reponse({ answers: {} }),
+      reponse({ answers: {}, response: '' }),
+      { isError: true, result: 'interrompu', text: 'interrompu' },
+      reponse({}, { isError: true }),
+      { result: { questions: QUESTIONS }, text: 'sans réponses' },
+    ]) {
+      etat.resultat = resultat
+      await posee($)
+    }
+    expect(compter('activite')).toBe(0)
+    expect(etat.toasts).toEqual([])
+  })
+
+  test('une panne pendant l annonce du réveil laisse la réponse intacte', async ($, on) => {
+    on('state.set', () => ({ deny: 'refused: no hooks module of that name is loaded' }))
+    const { etat } = monde(on, { nuit: etatInactif() })
+    etat.resultat = reponse()
+    etat.reponses.activite = { reveil: true, recap: 'NUIT : récap.' }
+    const r = await posee($)
+    expect(r.text).toBe('répondu')
+    expect(r.deny).toBeUndefined()
+    expect(etat.ouverts).toEqual([])
+    expect(etat.executees).toEqual(['AskUserQuestion'])
+  })
+
+  test('une question refusée par la nuit n est pas une réponse', async ($, on) => {
+    const { etat, compter } = monde(on, { nuit: etatActif() })
+    etat.resultat = reponse()
+    etat.reponses.question = { refuser: true, id: 1, texte: 'refus' }
+    expect((await posee($)).deny).toBe('refus')
+    expect(compter('activite')).toBe(0)
+  })
+
+  test('un noyau en panne ou un réveil sans récap laisse la réponse intacte', async ($, on) => {
+    const { etat } = monde(on, { nuit: etatInactif() })
+    etat.resultat = reponse()
+    for (const activite of [{ reveil: true }, { reveil: true, recap: '' }, { reveil: true, recap: 5 }, { reveil: 'oui', recap: 'x' }, { erreur: 'panne' }]) {
+      etat.reponses.activite = activite
+      const r = await posee($)
+      expect(r.context).toBeUndefined()
+      expect(r.text).toBe('répondu')
+    }
+    expect(etat.toasts).toEqual([])
   })
 })
 

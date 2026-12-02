@@ -166,6 +166,7 @@ node "<script>" chercher --projet P C-0107 M-0042                     # ces lign
 node "<script>" chercher --agent codex "mot"                          # dans la liste d'un autre agent
 node "<script>" fiche <ID>                                            # la fiche d'un sous-agent
 node "<script>" note --fiche <ID> [--genre g] "texte"                 # un sous-agent ajoute une note à SA fiche
+node "<script>" demander --fiche <ID> [--bloque] "question"           # un sous-agent demande de l'aide à l'agent principal (rappelée jusqu'à sa réponse)
 node "<script>" help                                                  # l'aide
 ```
 
@@ -211,10 +212,11 @@ Dans `~/.agent-memory-ledger`, jamais dans vos dépôts. Pour un autre emplaceme
 | `CONTEXT_LEDGER_SECOURS_DIR` | copie de secours du journal de la liste, de préférence sur un autre disque ; si le dossier principal est effacé, la liste est reconstruite depuis cette copie |
 | `CONTEXT_LEDGER_SECOURS_SYNCHRONE` | `1` : la copie de secours est écrite par le hook lui-même, qui attend le disque. Sans cette valeur, un travailleur détaché la fait (défaut, quand `CONTEXT_LEDGER_SECOURS_DIR` est posé). Sert aux bancs, ou à qui veut la copie à jour avant chaque réponse du hook |
 | `CONTEXT_LEDGER_RAPPEL_LIVRAISONS_MIN` | délai, en minutes, du rappel en cours de tour des résultats de sous-agents non traités (défaut : 20) |
+| `CONTEXT_LEDGER_DELAI_ARRET_S` | Claude Code : délai, en secondes, au bout duquel l'arrêt d'un sous-agent que rien n'a qualifié (ni notification de l'application, ni rapport) est tenu pour une fin (défaut : 60). `0` : un arrêt est une fin tout de suite, comme avant la 0.13.1 |
 | `CONTEXT_LEDGER_BUDGET_MS` | budget de temps d'un hook de la liste de travail, en millisecondes, démarrage de node compris. À poser seulement si vous changez les délais des hooks : gardez-le sous le plus court (voir « Délais ») |
 | `AML_DELAI_VERROU_MS` | délai, en millisecondes, d'attente du verrou des écritures de mémoire (défaut : 5000). Sert aux bancs ; il n'y a aucune raison d'y toucher |
 | `AML_GARDES_SCRIPTS`, `AML_GARDES_EN_MUTATION`, `AML_GARDES_BASE_TESTS` | bancs seulement : dossier `scripts/` à tester, drapeau d'une exécution sur une copie mutée, dossier de travail des bancs des gardes. Ne jamais les poser |
-| `COCKPIT_CORE_TESTE`, `COCKPIT_CLI_TESTE`, `CONSIGNES_CORE_TESTE`, `REGULATEUR_CORE_TESTE`, `QUOTA_CORE_TESTE`, `QUOTA_NATIVE_TESTE`, `PAUSE_CORE_TESTE`, `NUIT_CORE_TESTE`, `AGENTS_NOMS_TESTE` | bancs seulement : noyau, ligne de commande ou module à tester (une copie altérée, pour les preuves par mutation). Ne jamais les poser |
+| `COCKPIT_CORE_TESTE`, `COCKPIT_CLI_TESTE`, `CONSIGNES_CORE_TESTE`, `REGULATEUR_CORE_TESTE`, `QUOTA_CORE_TESTE`, `QUOTA_NATIVE_TESTE`, `PAUSE_CORE_TESTE`, `NUIT_CORE_TESTE`, `AGENTS_NOMS_TESTE`, `VERROU_SUR_TESTE`, `CONTEXT_LEDGER_CORE_TESTE`, `TRANSACTION_FILE_TESTE` | bancs seulement : noyau, ligne de commande ou module à tester (une copie altérée, pour les preuves par mutation). Ne jamais les poser |
 | `NUIT_GARDE`, `NUIT_GARDE_DELAI_MS`, `NUIT_VERROU_DELAI_MS` | bancs seulement : une fausse garde de sécurité à la place de `scripts/gardes/securite.js` que la Nuit interroge, le délai de cette garde, le délai d'attente du verrou de la Nuit. Ne jamais les poser |
 | `AML_PANNE_TEST` | bancs seulement : `apres-premiere-ecriture` interrompt une transaction de mémoire après son premier fichier, pour prouver qu'elle est rejouée. Ne jamais le poser |
 | `CONTEXT_LEDGER_SHELL` | shell dans lequel Codex lance ses commandes : `powershell` ou `bash`. Codex ne le dit pas aux hooks ; sans cette variable, la garde suppose PowerShell sous Windows et un shell POSIX ailleurs. À poser seulement si votre installation diffère (voir [docs/LIMITES.md](docs/LIMITES.md), garde) |
@@ -239,7 +241,7 @@ Le motif est une expression régulière appliquée au chemin ; le premier qui co
 | Après un outil | applique les preuves `[ctx]` (y compris celles d'un commit fait par un script, lu par la ligne que git écrit), dit tout de suite qu'un commit ne porte aucune mention, rappelle les preuves « partiel » répétées, suit les sous-agents lancés et relancés (Claude Code : le message qui fait repartir un agent déjà fini), annonce ceux qui viennent de finir et leurs commits (sans les appliquer), dit leurs signalements et ceux d'un autre agent principal, rappelle les résultats qui attendent, enregistre les réponses de l'utilisateur à un questionnaire (Claude Code) ; pour un sous-agent : lui rend sa fiche après un compactage de son contexte, ou lui donne sa consigne si son démarrage a manqué | journalise les commits (journal et résumé en une transaction), compte les éditions et les fichiers distincts |
 | Fin de tour | rappel borné par message humain et par état des livraisons ; un état inchangé ne provoque pas de nouvelle continuation | point de contrôle toutes les deux heures |
 | Démarrage d'un sous-agent | crée sa fiche et lui donne sa consigne | |
-| Fin d'un sous-agent | marque son résultat « à traiter » | |
+| Fin d'un sous-agent | retient l'arrêt, sans le dire fini : l'application l'émet à chaque fin de tour du sous-agent, y compris quand il attend son propre travail de fond. La notification qui suit dit ce qu'il est : en attente (la ligne reste « en cours », sa note le dit), rapport rendu (le résultat est marqué « à traiter »), ou arrêt sans rapport (« ARRÊTÉ SANS RAPPORT »). Sans notification, l'arrêt vaut une fin après 60 secondes | |
 | Avant compactage | | sauve l'état des dépôts |
 | Après compactage | réinjecte la liste (avec les sous-agents finis non traités) ; note le compactage d'un sous-agent, dont la fiche lui est rendue à son prochain outil | réinjecte les 6 dernières heures, sans les entrées automatiques |
 | Fin de session | | entrée « wip » si du travail n'est pas commité |
@@ -311,7 +313,7 @@ Les réglages sont communs : une valeur posée par la ligne de commande est appl
 
 Ce dépôt dit ce qui a été mesuré, et ce qui ne l'a pas été. Le détail est dans [docs/PREUVES.md](docs/PREUVES.md) : la table des bancs, ce qui a été observé en session réelle (y compris ce qui s'est mal passé) et ce qui n'a pas encore été observé.
 
-- **Par bancs** (à la 0.13.0) : 1 621 tests dans `npm test` et 474 pour les six modules d'interface (`npm run test:mods`), sans modèle, sur des événements simulés. Des preuves par mutation les accompagnent : on casse volontairement une protection dans une copie du code, et le banc doit rougir. 3 158 mutations pour le Cockpit (`npm run test:mutations`), 1 081 pour les modules d'interface (`npm run test:mutations-mods`), et celles de la mémoire, de la liste de travail et des gardes, jouées par leurs bancs.
+- **Par bancs** (à la 0.13.1) : 1 740 tests dans `npm test` et 484 pour les six modules d'interface (`npm run test:mods`), sans modèle, sur des événements simulés. Des preuves par mutation les accompagnent : on casse volontairement une protection dans une copie du code, et le banc doit rougir. 3 230 mutations pour le Cockpit (`npm run test:mutations`), 1 093 pour les modules d'interface (`npm run test:mutations-mods`), et celles de la mémoire, de la liste de travail et des gardes, jouées par leurs bancs.
 - **En conditions réelles** : la mémoire et la liste de travail, observées avec Claude Code et Codex sur l'installation dont ce code est issu.
 - **Pas encore observé en conditions réelles** : les trois gardes, les hooks de Codex du Cockpit et les six modules d'interface chargés depuis ce dépôt ; macOS et Linux.
 
@@ -321,7 +323,7 @@ Ce dépôt dit ce qui a été mesuré, et ce qui ne l'a pas été. Le détail es
 npm test                      # tous les bancs de Node ; long, chaque hook testé est un vrai processus (un quart d'heure environ, davantage sur une machine chargée)
 npm run test:rapide           # les mêmes, sans leurs mutations
 node --test tests/memoire.test.js   # un seul banc
-npm run test:mutations        # les trente scripts de mutation du Cockpit (logiques, noyaux, commandes, hooks de Codex, emplacements des modules), l'un après l'autre ; très long
+npm run test:mutations        # les trente et un scripts de mutation du Cockpit (logiques, noyaux, commandes, hooks de Codex, emplacements des modules), l'un après l'autre ; très long
 npm run test:mods             # les bancs des six modules d'interface de Claude Code, par `claude plugin test` (le moteur : AML_MOTEUR_CLAUDE, sinon la commande claude) ; hors de `npm test`
 npm run test:mutations-mods   # les six scripts de mutation des modules, l'un après l'autre ; long
 ```
@@ -363,6 +365,7 @@ La liste complète est dans [docs/LIMITES.md](docs/LIMITES.md). Les principales 
 - [docs/LIMITES.md](docs/LIMITES.md) : toutes les limites connues.
 - [docs/REGLES-POUR-AGENTS.md](docs/REGLES-POUR-AGENTS.md) : le bloc à copier dans vos instructions.
 - [docs/GABARIT-BRIEF-SOUS-AGENT.md](docs/GABARIT-BRIEF-SOUS-AGENT.md) : un brief qui fait démarrer un sous-agent vite et rend compte de ce qu'il a lu.
+- [docs/GABARIT-REGISTRE-VERIFICATION.md](docs/GABARIT-REGISTRE-VERIFICATION.md) : un fichier de reprise pour un gros chantier (ce qui est vérifié, ce qui ne l'est pas, la prochaine action), relu après chaque compactage et lié aux lignes de la liste par leur note.
 
 ## Licence
 

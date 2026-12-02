@@ -320,31 +320,37 @@ function pidVivant(pid) {
   try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
 }
 
-// Création exclusive : deux rafraîchissements simultanés ne passent jamais ensemble.
+// Création exclusive : deux rafraîchissements simultanés ne passent jamais ensemble. Rend le contenu écrit (le jeton du verrou), ou null
+// quand le verrou est occupé.
 function prendreVerrou(chemin) {
   const contenu = JSON.stringify({ pid: process.pid, ts: Date.now() });
   fs.mkdirSync(path.dirname(chemin), { recursive: true });
   for (let essai = 0; essai < 2; essai++) {
-    try { fs.writeFileSync(chemin, contenu, { flag: 'wx' }); return true; } catch (e) {
+    try { fs.writeFileSync(chemin, contenu, { flag: 'wx' }); return contenu; } catch (e) {
       if (e.code !== 'EEXIST') throw e;
+      let vu;
+      try { vu = fs.readFileSync(chemin, 'utf8'); } catch (_) { continue; } // rendu entre-temps : nouvel essai
       const v = lireJson(chemin, null);
-      if (v && Number.isFinite(v.ts) && Date.now() - v.ts < VERROU_PERIME_MS && pidVivant(v.pid)) return false;
-      try { fs.unlinkSync(chemin); } catch (_) { /* repris entre-temps par un autre */ }
+      if (v && Number.isFinite(v.ts) && Date.now() - v.ts < VERROU_PERIME_MS && pidVivant(v.pid)) return null;
+      // Retiré seulement s'il est encore celui qu'on a lu : son détenteur peut l'avoir rendu, et un autre en avoir pris un neuf.
+      try { if (fs.readFileSync(chemin, 'utf8') === vu) fs.unlinkSync(chemin); } catch (_) { /* rendu entre-temps */ } // ancre-mutation:git-relecture
     }
   }
-  return false;
+  return null;
 }
 
 async function rafraichirGit(cfg) {
   const c = estObjet(cfg) ? cfg : lireConfig();
   const verrou = path.join(racine(), 'git-etat.verrou');
-  if (!prendreVerrou(verrou)) return { ignore: 'verrou' };
+  const jeton = prendreVerrou(verrou);
+  if (jeton === null) return { ignore: 'verrou' };
   try {
     const depots = await Promise.all((c.worktrees || []).map(analyserDepot));
     ecrireJson(path.join(racine(), 'git-etat.json'), { mesureA: new Date().toISOString(), depots });
     return { ok: true, depots };
   } finally {
-    try { fs.unlinkSync(verrou); } catch (_) { /* déjà retiré */ }
+    // Rendu seulement s'il est encore le nôtre : l'arrivée d'un autre détenteur n'est pas défaite par notre fin.
+    try { if (fs.readFileSync(verrou, 'utf8') === jeton) fs.unlinkSync(verrou); } catch (_) { /* déjà retiré */ } // ancre-mutation:git-liberation
   }
 }
 

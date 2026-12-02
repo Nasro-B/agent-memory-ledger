@@ -30,10 +30,10 @@ const BOM = `${String.fromCharCode(92)}uFEFF`;
 
 const LIRE_BOM = `JSON.parse((await $.fs.read(chemin)).replace(/^${BOM}/, ''))`;
 const SOUMETTRE = '$.clock.after(0, () => enFond($.prompt.submit({ text })))';
-const OUVRIR_REVEIL = "    await $.ui.open({ id: PANNEAU, title: 'Nuit' })\n\n    return next({ ...e";
+const OUVRIR_REVEIL = "  await $.ui.open({ id: PANNEAU, title: 'Nuit' })\n\n  return r.valeur.recap";
 const OUVRIR_CMD = "if (ouvrir) await $.ui.open({ id: PANNEAU, title: 'Nuit' })";
 const QUESTION_FIN = "    const texte = await refus($, 'question', { tool_input: { questions: e.questions } })\n\n    return texte === undefined ? next(e) : { deny: texte }";
-const garde = tool => `on('tool.call', { tool: '${tool}' }, async ($, e, next) => {\n    const texte = await refusGarde($, '${tool}', e.command)\n\n    return texte === undefined ? next(e) : { deny: texte }`;
+const garde = tool => `on('tool.call', { tool: '${tool}' }, async ($, e, next) => {\n    const texte = await refusGarde($, '${tool}', e.command, e.agentId)\n\n    return texte === undefined ? next(e) : { deny: texte }`;
 const BASH = garde('Bash');
 const PS = garde('PowerShell');
 const RETOUR_REFUS = 'return texte === undefined ? next(e) : { deny: texte }';
@@ -122,13 +122,17 @@ const MUTATIONS = [
   { nom: 'nm-refus-entree-perdue', f: R, de: 'const r = await appeler($, operation, entree)', vers: 'const r = await appeler($, operation, {})' },
   { nom: 'nm-refus-non-true', f: R, de: 'const r = await appeler($, operation, entree)\n  if (r.valeur.refuser !== true || ', vers: 'const r = await appeler($, operation, entree)\n  if (' },
   { nom: 'nm-refus-texte-vide', f: R, de: "const r = await appeler($, operation, entree)\n  if (r.valeur.refuser !== true || typeof r.valeur.texte !== 'string' || r.valeur.texte === ''", vers: "const r = await appeler($, operation, entree)\n  if (r.valeur.refuser !== true || typeof r.valeur.texte !== 'string'" },
-  { nom: 'nm-refus-rafraichir-omis', f: R, de: 'return undefined\n  await rafraichir($)\n\n  return r.valeur.texte\n}\n\nasync function refusGarde', vers: 'return undefined\n\n  return r.valeur.texte\n}\n\nasync function refusGarde' },
-  { nom: 'nm-refus-texte-perdu', f: R, de: '  return r.valeur.texte\n}\n\nasync function refusGarde', vers: "  return 'refus'\n}\n\nasync function refusGarde" },
+  { nom: 'nm-refus-rafraichir-omis', f: R, de: 'return undefined\n  await rafraichir($)\n\n  return r.valeur.texte\n}\n\n// agentId', vers: 'return undefined\n\n  return r.valeur.texte\n}\n\n// agentId' },
+  { nom: 'nm-refus-texte-perdu', f: R, de: '  return r.valeur.texte\n}\n\n// agentId', vers: "  return 'refus'\n}\n\n// agentId" },
   // garde de sécurité (Bash, PowerShell)
   { nom: 'nm-garde-chemin-rapide-omis', f: R, de: '  if (!(await nuitActive($))) return undefined\n', vers: '' },
   { nom: 'nm-garde-operation-fausse', f: R, de: "appeler($, 'garde', {", vers: "appeler($, 'question', {" },
-  { nom: 'nm-garde-outil-perdu', f: R, de: '{ tool_name: tool, tool_input: { command: commande }, ...(', vers: "{ tool_name: 'Bash', tool_input: { command: commande }, ...(" },
-  { nom: 'nm-garde-commande-perdue', f: R, de: '{ tool_name: tool, tool_input: { command: commande }, ...(', vers: "{ tool_name: tool, tool_input: { command: '' }, ...(" },
+  { nom: 'nm-garde-outil-perdu', f: R, de: '{ tool_name: tool, tool_input: { command: commande }, ...sousAgent, ...(', vers: "{ tool_name: 'Bash', tool_input: { command: commande }, ...sousAgent, ...(" },
+  { nom: 'nm-garde-commande-perdue', f: R, de: '{ tool_name: tool, tool_input: { command: commande }, ...sousAgent, ...(', vers: "{ tool_name: tool, tool_input: { command: '' }, ...sousAgent, ...(" },
+  // identifiant du sous-agent transmis au noyau (le refus lui est adressé)
+  { nom: 'nm-garde-agent-perdu', f: R, de: 'tool_input: { command: commande }, ...sousAgent, ...(', vers: 'tool_input: { command: commande }, ...(' },
+  { nom: 'nm-garde-agent-cle-fausse', f: R, de: '{ agent_id: agentId }', vers: '{ agent: agentId }' },
+  { nom: 'nm-garde-agent-toujours', f: R, de: 'agentId === undefined ? {} : { agent_id: agentId }', vers: "{ agent_id: agentId ?? 'x' }" },
   { nom: 'nm-garde-commande-cle-fausse', f: R, de: 'tool_input: { command: commande }', vers: 'tool_input: { cmd: commande }' },
   { nom: 'nm-garde-outil-cle-fausse', f: R, de: 'tool_name: tool,', vers: 'tool: tool,' },
   { nom: 'nm-garde-tool-nom-cle-fausse', f: R, de: 'tool_input: { command: commande }', vers: 'input: { command: commande }' },
@@ -145,7 +149,7 @@ const MUTATIONS = [
   { nom: 'nm-powershell-tout-refuse', f: R, de: PS, vers: PS.replace(RETOUR_REFUS, "return { deny: texte ?? 'non' }") },
   { nom: 'nm-powershell-texte-perdu', f: R, de: PS, vers: PS.replace(RETOUR_REFUS, "return texte === undefined ? next(e) : { deny: 'refus' }") },
   // question refusée (AskUserQuestion)
-  { nom: 'nm-question-non-gardee', f: R, de: "on('tool.call', { tool: 'AskUserQuestion' }", vers: "on('tool.call', { tool: 'AskUserQuestion2' }" },
+  { nom: 'nm-question-non-gardee', f: R, de: "on('tool.call', { tool: 'AskUserQuestion' }, async ($, e, next) => {\n    if (!(await nuitActive($))) return next(e)", vers: "on('tool.call', { tool: 'AskUserQuestion2' }, async ($, e, next) => {\n    if (!(await nuitActive($))) return next(e)" },
   { nom: 'nm-question-chemin-rapide-omis', f: R, de: "    if (!(await nuitActive($))) return next(e)\n    const texte = await refus($, 'question'", vers: "    const texte = await refus($, 'question'" },
   { nom: 'nm-question-operation-fausse', f: R, de: "refus($, 'question', ", vers: "refus($, 'garde', " },
   { nom: 'nm-question-questions-perdues', f: R, de: '{ tool_input: { questions: e.questions } }', vers: '{ tool_input: { questions: [] } }' },
@@ -161,10 +165,10 @@ const MUTATIONS = [
   { nom: 'nm-submit-reveil-non-true', f: R, de: 'r.valeur.reveil !== true || ', vers: '' },
   { nom: 'nm-submit-recap-non-string', f: R, de: "typeof r.valeur.recap !== 'string' || r.valeur.recap === ''", vers: "r.valeur.recap === ''" },
   { nom: 'nm-submit-recap-vide', f: R, de: "typeof r.valeur.recap !== 'string' || r.valeur.recap === ''", vers: "typeof r.valeur.recap !== 'string'" },
-  { nom: 'nm-submit-toast-omis', f: R, de: "    $.ui.toast('Nuit terminée : le récap est dans le panneau Nuit (/nuit recap).')\n", vers: '' },
+  { nom: 'nm-submit-toast-omis', f: R, de: "  $.ui.toast('Nuit terminée : le récap est dans le panneau Nuit (/nuit recap).')\n", vers: '' },
   { nom: 'nm-submit-toast-texte', f: R, de: "$.ui.toast('Nuit terminée : le récap est dans le panneau Nuit (/nuit recap).')", vers: "$.ui.toast('Nuit terminée.')" },
-  { nom: 'nm-submit-rafraichir-omis', f: R, de: "    await rafraichir($)\n    await $.ui.open({ id: PANNEAU, title: 'Nuit' })\n\n    return next({ ...e", vers: "    await $.ui.open({ id: PANNEAU, title: 'Nuit' })\n\n    return next({ ...e" },
-  { nom: 'nm-submit-ouverture-omise', f: R, de: OUVRIR_REVEIL, vers: '\n    return next({ ...e' },
+  { nom: 'nm-submit-rafraichir-omis', f: R, de: "  await rafraichir($)\n  await $.ui.open({ id: PANNEAU, title: 'Nuit' })\n\n  return r.valeur.recap", vers: "  await $.ui.open({ id: PANNEAU, title: 'Nuit' })\n\n  return r.valeur.recap" },
+  { nom: 'nm-submit-ouverture-omise', f: R, de: OUVRIR_REVEIL, vers: '\n  return r.valeur.recap' },
   { nom: 'nm-submit-titre-faux', f: R, de: OUVRIR_REVEIL, vers: OUVRIR_REVEIL.replace("title: 'Nuit'", "title: 'Autre'") },
   { nom: 'nm-submit-panneau-faux', f: R, de: OUVRIR_REVEIL, vers: OUVRIR_REVEIL.replace('id: PANNEAU', "id: 'autre'") },
   { nom: 'nm-submit-context-perdu', f: R, de: 'context: [...(e.context ?? []), recap]', vers: 'context: [recap]' },
@@ -174,7 +178,22 @@ const MUTATIONS = [
   { nom: 'nm-submit-reveil-sans-next', f: R, de: 'return next({ ...e, context: [...(e.context ?? []), recap] })', vers: 'return { text: e.text }' },
   { nom: 'nm-submit-reveil-texte-perdu', f: R, de: 'return next({ ...e, context: [...(e.context ?? []), recap] })', vers: "return next({ ...e, text: '', context: [...(e.context ?? []), recap] })" },
   { nom: 'nm-submit-passage-sans-next', f: R, de: 'COMMANDE_NUIT.test(e.text)) return next(e)', vers: 'COMMANDE_NUIT.test(e.text)) return { text: e.text }' },
-  { nom: 'nm-submit-echec-sans-next', f: R, de: "r.valeur.recap === '') return next(e)", vers: "r.valeur.recap === '') return { text: e.text }" },
+  { nom: 'nm-submit-echec-sans-next', f: R, de: "r.valeur.recap === '') return undefined", vers: "r.valeur.recap === '') return 'x'" },
+  // réponse de l'utilisateur à un questionnaire : elle date son activité et rend le récap avec la réponse
+  { nom: 'nm-reponse-non-gardee', f: R, de: "on('tool.call', { tool: 'AskUserQuestion' }, async ($, e, next) => {\n    const resultat = await next(e)", vers: "on('tool.call', { tool: 'AskUserQuestion2' }, async ($, e, next) => {\n    const resultat = await next(e)" },
+  { nom: 'nm-reponse-erreur-comptee', f: R, de: '  if (r.isError === true) return false\n', vers: '' },
+  { nom: 'nm-reponse-silence-compte', f: R, de: '  if (lu.afkTimeoutMs !== undefined) return false\n', vers: '' },
+  { nom: 'nm-reponse-vide-comptee', f: R, de: "return Object.keys(lu.answers ?? {}).length > 0 || (typeof lu.response === 'string' && lu.response !== '')", vers: 'return true' },
+  { nom: 'nm-reponse-libre-ignoree', f: R, de: " || (typeof lu.response === 'string' && lu.response !== '')", vers: '' },
+  // Réalignée le jour de son écriture (jamais publiée) : sa première forme retirait la condition « résultat refusé », équivalente pour
+  // le moteur de test (un refus ne porte jamais de réponse) et donc survivante. Celle-ci retire le contrôle de la réponse elle-même.
+  { nom: 'nm-reponse-sans-controle', f: R, de: 'if (resultat.deny !== undefined || !reponseDeLUtilisateur(resultat)) return resultat', vers: 'if (resultat.deny !== undefined) return resultat' },
+  { nom: 'nm-reponse-recap-perdu', f: R, de: 'return recap === undefined ? resultat : { ...resultat, context: [...(resultat.context ?? []), recap] }', vers: 'return resultat' },
+  { nom: 'nm-reponse-contexte-ecrase', f: R, de: 'context: [...(resultat.context ?? []), recap] }', vers: 'context: [recap] }' },
+  // Réalignée le jour de son écriture (jamais publiée) : sa première forme retirait le `.catch` du hook de la réponse, équivalente pour le
+  // moteur de test (il écarte sans bruit un hook qui lève, voir docs/LIMITES.md) et donc survivante ; la propriété (une panne après next
+  // laisse la réponse intacte, la question n'est pas rejouée) est prouvée par un test, pas par une mutation. Celle-ci retire l'appel du réveil.
+  { nom: 'nm-reponse-reveil-omis', f: R, de: '    const recap = await reveiller($)\n\n    return recap === undefined ? resultat', vers: '    const recap = undefined\n\n    return recap === undefined ? resultat' },
   // fin de tour
   { nom: 'nm-fin-sans-next', f: R, de: '    const resultat = await next(e)\n    if (e.agentId === undefined)', vers: '    const resultat = { text: e.answer }\n    if (e.agentId === undefined)' },
   { nom: 'nm-fin-sous-agent-non-ignore', f: R, de: 'if (e.agentId === undefined) await enchainer($, e.reason)', vers: 'await enchainer($, e.reason)' },

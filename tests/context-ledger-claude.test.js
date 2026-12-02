@@ -65,7 +65,8 @@ function dossier(nom) {
 function envPour(dir) {
   // CONTEXT_LEDGER_BUDGET_MS : les bancs saturent eux-mêmes la machine (un processus par hook) ; le budget
   // de temps réel d'un hook n'est mesuré que par le test qui lui est dédié.
-  const env = Object.assign({ CONTEXT_LEDGER_BUDGET_MS: '600000' }, process.env, { AGENT_MEMORY_LEDGER_HOME: path.dirname(dir) });
+  // CONTEXT_LEDGER_DELAI_ARRET_S : dans ce banc, un arrêt de sous-agent vaut fin tout de suite ; le délai de confirmation réel a son banc (context-ledger-etat-reel.test.js).
+  const env = Object.assign({ CONTEXT_LEDGER_BUDGET_MS: '600000', CONTEXT_LEDGER_DELAI_ARRET_S: '0' }, process.env, { AGENT_MEMORY_LEDGER_HOME: path.dirname(dir) });
   delete env.CONTEXT_LEDGER_DIR;
   delete env.CONTEXT_LEDGER_HOOK;
   delete env.CONTEXT_LEDGER_EN_MUTATION;
@@ -1296,7 +1297,7 @@ function copie(nom, fichierRel, ancre, remplacement) {
   const src = path.join(path.dirname(HOOK), '..');
   const dest = path.join(RUN, nom, 'scripts');
   for (const d of ['claude', 'lib']) fs.mkdirSync(path.join(dest, d), { recursive: true });
-  for (const f of ['claude/context-ledger.js', 'lib/context-ledger-core.js', 'lib/config.js', 'lib/commande-git.js', 'secours-worker.js']) {
+  for (const f of ['claude/context-ledger.js', 'lib/context-ledger-core.js', 'lib/config.js', 'lib/commande-git.js', 'lib/verrou-sur.js', 'secours-worker.js']) {
     fs.copyFileSync(path.join(src, f), path.join(dest, f));
   }
   if (ancre) {

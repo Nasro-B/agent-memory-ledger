@@ -241,13 +241,28 @@ function suiteTranscript(input) {
 // Livraisons des sous-agents et des workflows. Le suivi lui-même est dans le
 // noyau (suivreTache, finirTache, texteLivraisons) ; ici, seulement les formes propres à Claude Code.
 
-// Notification de fin de tâche contenue dans un texte -> { id, statut } ou null.
+// Notification de fin de tâche contenue dans un texte -> { id, statut, etat } ou null.
 function finDeTache(texte) {
   const t = String(texte || '');
   if (!t.includes('<task-notification>')) return null;
   const id = (/<task-id>([^<\s]+)<\/task-id>/.exec(t) || [])[1];
   if (!id) return null;
-  return { id, statut: (/<status>([^<]+)<\/status>/.exec(t) || [])[1] || 'terminé' };
+  return { id, statut: (/<status>([^<]+)<\/status>/.exec(t) || [])[1] || 'terminé', etat: etatDeNotification(t) };
+}
+
+// État réel que la notification dit d'un sous-agent. Formes relevées dans une session réelle : le statut vaut
+// « completed » dans les trois cas, seul le texte les distingue. Le résultat prime : un rapport rendu est une fin
+// même si du travail de fond tourne encore. null : forme inconnue (workflow, autre version), le statut fait foi
+// comme avant.
+function etatDeNotification(t) {
+  const resultat = (/<result>([\s\S]*?)<\/result>/.exec(t) || [])[1] || '';
+  if (/report was delivered to you/i.test(resultat)) return 'rapport'; // ancre-mutation:notification-rapport
+  if (/ended without delivering a report/i.test(resultat)) return 'sans-rapport'; // ancre-mutation:notification-sans-rapport
+  // Attente : chacun des trois marqueurs suffit (le résultat, la note, le résumé).
+  if (/has not reported yet/i.test(resultat)) return 'attente'; // ancre-mutation:notification-attente-resultat
+  if (/<note>\s*This agent stopped with background work of its own still running/i.test(t)) return 'attente'; // ancre-mutation:notification-attente-note
+  if (/<summary>[^<]*is waiting on its own background work\s*<\/summary>/i.test(t)) return 'attente'; // ancre-mutation:notification-attente-resume
+  return null;
 }
 
 // Une ligne du transcript : notification arrivée en cours de tour (pièce jointe) ou en tour séparé.
@@ -289,12 +304,32 @@ function tacheRelancee(input) {
   return tr && typeof tr === 'object' && tr.resumedAgentId ? String(tr.resumedAgentId) : null;
 }
 
+// Message que l'agent principal envoie à un sous-agent (SendMessage, tool_input.to = identifiant du sous-agent) : ses
+// questions et blocages d'avant sont répondus (demande d'aide). Un envoi refusé (success false) ne répond à rien.
+function destinataireMessage(input) {
+  if (input.tool_name !== 'SendMessage') return null;
+  const to = input.tool_input && input.tool_input.to;
+  let tr = input.tool_response;
+  if (typeof tr === 'string') { try { tr = JSON.parse(tr); } catch (_) { tr = null; } }
+  if (tr && typeof tr === 'object' && tr.success === false) return null;
+  return typeof to === 'string' && to.trim() ? to.trim() : null;
+}
+
 // Fin d'une tâche suivie. reprise = true seulement pour un événement reçu en direct (SubagentStop) : le
 // transcript et les tours de notification peuvent revoir une fin déjà traitée.
-function marquerFin(input, id, statut, reprise = false) {
-  return core.finirTache({ agent: AGENT, sessionId: input.session_id, id, statut, reprise,
+function marquerFin(input, id, statut, reprise = false, depuisArret = false) {
+  return core.finirTache({ agent: AGENT, sessionId: input.session_id, id, statut, reprise, depuisArret,
     resultat: input.agent_transcript_path, livraisonId: input.turn_id || input.tool_use_id,
     dernierMessage: input.last_assistant_message });
+}
+
+// Ce qu'une notification de fin fait au suivi (l'état réel est dit, jamais supposé) :
+//  - le sous-agent attend son propre travail de fond : il reste « en cours », sa ligne le dit, rien n'est annoncé ;
+//  - il s'est arrêté sans rendre son rapport : la fin est marquée « sans rapport » ;
+//  - sinon : la fin, avec le statut de la notification. Elle confirme l'arrêt vu en direct, s'il y en a un.
+function appliquerNotification(input, f) {
+  if (f.etat === 'attente') return core.attendreTache({ agent: AGENT, sessionId: input.session_id, id: f.id }); // ancre-mutation:notification-attente-appliquee
+  return marquerFin(input, f.id, f.etat === 'sans-rapport' ? 'sans rapport' : f.statut, false, true);
 }
 
 // Ce que l'orchestrateur doit lire avant la fin du tour : fins pas encore annoncées (SubagentStop marque
@@ -333,7 +368,7 @@ function rattraperMessagesEnFile(input) {
   // Fins de sous-agents et de workflows vues dans le transcript (filet de SubagentStop). L'annonce à
   // l'orchestrateur est faite par suiviEnCours, quel que soit l'événement qui a marqué la fin.
   for (const f of suite.fins || []) {
-    try { marquerFin(input, f.id, f.statut); } catch (_) { /* réessayé par SubagentStop ou au rappel */ }
+    try { appliquerNotification(input, f); } catch (_) { /* réessayé par SubagentStop ou au rappel */ }
   }
   if (!bilan.echecs.length) {
     try { core.modifierSession(AGENT, input.session_id, s => { s.transcriptVu = suite.vu; }); } catch (_) { /* relu au prochain passage */ }
@@ -358,7 +393,7 @@ function surUserPromptSubmit(input) {
   // UserPromptSubmit se déclenche aussi pour les tours injectés : ce ne sont pas des messages de l'utilisateur.
   // Un tour ouvert par la fin d'un sous-agent marque sa livraison « à traiter » et le dit au modèle.
   if (prompt.trimStart().startsWith('<task-notification>')) {
-    try { const f = finDeTache(prompt); if (f) marquerFin(input, f.id, f.statut); } catch (_) { /* rappelé en fin de tour */ }
+    try { const f = finDeTache(prompt); if (f) appliquerNotification(input, f); } catch (_) { /* rappelé en fin de tour */ }
     let file = { ids: [], messages: [], echecs: [], projet: null };
     try { file = rattraperMessagesEnFile(input); } catch (_) { /* rien */ }
     sortir('UserPromptSubmit', [texteMessagesEnFile(file), suiviEnCours(input)].filter(Boolean).join('\n'));
@@ -373,7 +408,7 @@ function surUserPromptSubmit(input) {
     // sous-agent est déjà close (il a été relancé sans que la relance soit vue), une nouvelle ligne le suit.
     try {
       core.finirTache({ agent: AGENT, sessionId: input.session_id, id: expediteur, statut: 'terminé', reprise: true, // ancre-mutation:rapport-nouvelle-livraison
-        livraisonId: 'rapport:' + (input.prompt_id || ''), dernierMessage: empreinte(prompt) });
+        livraisonId: 'rapport:' + (input.prompt_id || ''), dernierMessage: empreinte(prompt), depuisArret: true }); // ancre-mutation:rapport-depuis-arret
     } catch (_) { /* rappelé en fin de tour */ }
     let file = { ids: [], messages: [], echecs: [], projet: null };
     try { file = rattraperMessagesEnFile(input); } catch (_) { /* rien */ }
@@ -504,6 +539,9 @@ function surPostToolUse(input) {
       suivi = `Fichier contexte : la relance du sous-agent ${relancee} n'a PAS pu être inscrite (${e && e.message ? e.message : e}) : inscris-la toi-même avec la commande ajouter.`;
     }
   }
+  // Message envoyé à un sous-agent suivi : il a reçu une réponse, le rappel de ses questions s'arrête.
+  const destinataire = destinataireMessage(input);
+  if (destinataire) { try { core.repondreTache({ agent: AGENT, sessionId: input.session_id, cible: destinataire }); } catch (_) { /* rappelé au prochain événement */ } } // ancre-mutation:reponse-detectee
   const p = core.preuvesDepuisOutil({
     toolName: input.tool_name, toolInput: input.tool_input, toolResponse: input.tool_response, cwd: input.cwd,
     avecCommitNu: true,
@@ -571,10 +609,14 @@ function surStop(input) {
   sortir('Stop', [texte, complement, core.texteLivraisons({ agent: AGENT, sessionId: input.session_id, dernierMessage: input.last_assistant_message })].filter(Boolean).join('\n'));
 }
 
-// Fin d'un sous-agent (événement de la session parente, qui porte l'agent_id du sous-agent).
+// Arrêt d'un sous-agent (événement de la session parente, qui porte l'agent_id du sous-agent). Constat réel :
+// l'application l'émet à CHAQUE fin de tour du sous-agent, y compris quand il s'arrête en attendant son propre
+// travail de fond. Ce n'est donc pas une fin : l'arrêt est retenu, et c'est la notification (ou le rapport) qui
+// dit ce qu'il est. Sans rien pour le dire après le délai, il est tenu pour une fin (filet du noyau).
 function surSubagentStop(input) {
   if (!input.agent_id) return;
-  marquerFin(input, String(input.agent_id), 'terminé', true);
+  core.arreterTache({ agent: AGENT, sessionId: input.session_id, id: String(input.agent_id), // ancre-mutation:arret-pas-une-fin
+    resultat: input.agent_transcript_path, livraisonId: input.turn_id || input.tool_use_id, dernierMessage: input.last_assistant_message });
 }
 
 // ---------------------------------------------------------------------------

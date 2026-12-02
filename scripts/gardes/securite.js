@@ -38,6 +38,56 @@ const cs = require('../lib/commande-securite.js');
 const checklist = require('../lib/checklist-commit.js');
 const { resolveCommitTarget } = require('../lib/commande-git.js');
 
+// Refus adressé à un SOUS-AGENT (l'événement porte agent_id). Constat réel : un sous-agent écrit une note ou une commande qui
+// CITE en clair ce que cette garde refuse ; la garde refuse, et son tour peut s'arrêter sans rapport. Le refus d'un sous-agent
+// se termine donc par une consigne, et une trace (quelle garde, quelle règle, quel sous-agent, JAMAIS la commande) est écrite
+// pour que le suivi de l'agent principal le prévienne. Aucune règle de refus n'est touchée ; la sortie d'un refus ne porte
+// jamais d'ordre d'arrêt (ni continue:false ni stopReason), pour aucun agent.
+const CONSIGNE_SOUS_AGENT = ' | CONSIGNE SOUS-AGENT : ne contourne pas ce refus ; ne cite pas en clair ce que la garde refuse (décris-le en mots, ou écris-le dans un fichier avec l\'outil de fichier) ; continue ta mission et dis ce refus dans ton rapport.';
+const CONSIGNE_NOTE = ' Ta note ou ta demande a été refusée parce qu\'elle CITE ce que la garde interdit : réécris-la en le décrivant en mots (par exemple « une suppression récursive forcée », « l\'option qui saute les vérifications de git »), sans le citer, ou mets le détail dans un fichier et cite seulement son chemin.';
+
+// Identifiant court de chaque règle de refus, retrouvé par le début de son message (les règles elles-mêmes ne sont pas touchées).
+const REGLES = [
+  [/^wrangler deploy/i, 'wrangler-sans-keep-vars'],
+  [/^Pouss[ée]e forc[ée]e/i, 'force-push'],
+  [/^Suppression ou renommage d'une branche/i, 'branche-de-sauvegarde'],
+  [/^Suppression r[ée]cursive forc[ée]e/i, 'rm-recursif-force'],
+  [/^git clean/i, 'git-clean-force'],
+  [/^Suppression r[ée]cursive Windows/i, 'suppression-recursive-windows'],
+  [/^git reset/i, 'git-reset-hard'],
+  [/^Option de saut des v[ée]rifications de git/i, 'saute-les-verifications-git'],
+  [/^COMMIT REFUSE/i, 'checklist-infra-avant-commit'],
+  [/^Rappel avant commit NON V[ÉE]RIFI[ÉE]/i, 'checklist-non-verifiee'],
+];
+
+// L'appel d'un sous-agent : { id, session, outil, note } ou null pour l'agent principal. note : la commande refusée est une note ou
+// une demande de la liste de travail (le conseil de réécriture ne vaut que pour elle).
+function sousAgentDe(brut, commande) {
+  let input;
+  try { input = JSON.parse(brut); } catch (_) { return null; }
+  if (!input || typeof input !== 'object' || typeof input.agent_id !== 'string' || !input.agent_id) return null;
+  return {
+    id: input.agent_id, session: input.session_id, outil: input.tool_name,
+    note: /context-ledger(?:\.js)?["']?\s+(?:note|demander)\b/i.test(String(commande || '')),
+  };
+}
+
+// Trace lue par le suivi de l'agent principal : <racine de la liste>/.refus-gardes/<session>.jsonl, une ligne par refus.
+function tracerRefus(sa, blocs) {
+  const fs = require('fs');
+  const path = require('path');
+  const session = String(sa.session || '').replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 120);
+  if (!session) return;
+  const e = process.env.CONTEXT_LEDGER_DIR;
+  const racine = path.resolve(e && e.trim() ? e.trim() : config.chemins().contexte);
+  const regles = [...new Set(blocs.map(b => { const r = REGLES.find(x => x[0].test(String(b))); return r ? r[1] : 'regle-inconnue'; }))];
+  fs.mkdirSync(path.join(racine, '.refus-gardes'), { recursive: true });
+  fs.appendFileSync(path.join(racine, '.refus-gardes', session + '.jsonl'), JSON.stringify({
+    le: new Date().toISOString(), garde: 'securite', regles,
+    agent_id: String(sa.id).slice(0, 80), outil: String(sa.outil || '').slice(0, 40),
+  }) + '\n');
+}
+
 // Mots entiers, lettres accentuées comprises (\b ne connaît que l'ASCII : il ne voit pas de frontière devant
 // « évite » ni derrière « déjà »).
 const mots = liste => new RegExp('(?<![\\p{L}\\p{N}_])(?:' + liste + ')(?![\\p{L}\\p{N}_])', 'iu');
@@ -209,6 +259,7 @@ function analyser(entree, options) {
       raison: 'DANGER (refusé par la garde de sécurité) : ' + blocs.concat(demandes).join(' | ') +
         (avis.length ? ' | RAPPEL : ' + avis.join(' | ') : '') +
         ' | Ne contourne pas ce refus : explique le risque à l\'utilisateur et attends son ordre explicite.',
+      blocs, commande: original,
     };
   }
   if (demandes.length) {
@@ -242,7 +293,13 @@ function executer(brut, options) {
     r = { verdict: 'deny', raison: 'La garde de sécurité n\'a pas pu analyser la commande, elle est refusée (' + (e && e.message ? e.message : String(e)) + ').' }; // ancre-mutation:analyse-impossible
   }
   if (r.verdict === 'deny') {
-    const raison = r.raison + (notice ? ' | ' + notice : '');
+    let raison = r.raison + (notice ? ' | ' + notice : '');
+    // Un sous-agent : la consigne en dernier (la Nuit la lit après son repère), et la trace pour l'agent principal.
+    const sa = sousAgentDe(brut, r.commande);
+    if (sa) {
+      raison += CONSIGNE_SOUS_AGENT + (sa.note ? CONSIGNE_NOTE : ''); // ancre-mutation:refus-consigne-sous-agent
+      try { tracerRefus(sa, r.blocs || []); } catch (_) { /* la trace est un plus : le refus passe quand même */ } // ancre-mutation:refus-trace-ecrite
+    }
     return { stdout: refus(raison), stderr: agent === 'claude' ? raison + '\n' : '', code: agent === 'claude' ? 2 : 0 }; // ancre-mutation:sortie-refus
   }
   if (r.verdict === 'ask') {

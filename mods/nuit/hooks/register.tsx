@@ -154,11 +154,13 @@ async function refus($: EngineInterface, operation: string, entree: Record<strin
   return r.valeur.texte
 }
 
-async function refusGarde($: EngineInterface, tool: 'Bash' | 'PowerShell', commande: string): Promise<string | undefined> {
+// agentId : le sous-agent qui lance la commande (absent pour la conversation principale) : le noyau lui adresse alors le refus.
+async function refusGarde($: EngineInterface, tool: 'Bash' | 'PowerShell', commande: string, agentId: string | undefined): Promise<string | undefined> {
   if (!(await nuitActive($))) return undefined
   // Les accords de l'utilisateur ne sont joints que s'il y en a : le noyau consomme celui qui vaut pour cette commande exacte, une seule fois.
   const autorisees = [...accords].map(([id, empreinte]) => ({ id, empreinte }))
-  const r = await appeler($, 'garde', { tool_name: tool, tool_input: { command: commande }, ...(autorisees.length === 0 ? {} : { autorisees }) })
+  const sousAgent = agentId === undefined ? {} : { agent_id: agentId }
+  const r = await appeler($, 'garde', { tool_name: tool, tool_input: { command: commande }, ...sousAgent, ...(autorisees.length === 0 ? {} : { autorisees }) })
   if (typeof r.valeur.autorisee === 'number') accords.delete(r.valeur.autorisee)
   if (r.valeur.refuser !== true || typeof r.valeur.texte !== 'string' || r.valeur.texte === '') return undefined
   await rafraichir($)
@@ -200,7 +202,39 @@ function lignesDuRecap(recap: string): string[] {
   return i < 0 ? lignes : lignes.slice(0, i)
 }
 
+// La réponse de l'utilisateur à un questionnaire prouve qu'il est là. Une réponse rendue toute seule faute de réponse (afkTimeoutMs), une erreur
+// ou une réponse vide ne le prouvent pas.
+function reponseDeLUtilisateur(r: { isError?: boolean; result?: unknown }): boolean {
+  if (r.isError === true) return false
+  const lu = (r.result ?? {}) as { answers?: object; response?: unknown; afkTimeoutMs?: unknown }
+  if (lu.afkTimeoutMs !== undefined) return false
+
+  return Object.keys(lu.answers ?? {}).length > 0 || (typeof lu.response === 'string' && lu.response !== '')
+}
+
+// L'utilisateur est là (message ou réponse) : le noyau date son activité ; si une nuit prend fin, elle est annoncée et son récap est rendu.
+async function reveiller($: EngineInterface): Promise<string | undefined> {
+  const r = await appeler($, 'activite', {})
+  if (r.valeur.reveil !== true || typeof r.valeur.recap !== 'string' || r.valeur.recap === '') return undefined
+  $.ui.toast('Nuit terminée : le récap est dans le panneau Nuit (/nuit recap).')
+  await rafraichir($)
+  await $.ui.open({ id: PANNEAU, title: 'Nuit' })
+
+  return r.valeur.recap
+}
+
 export const register: Register = on => {
+  // Sa réponse date son activité, comme un message : sans cela, une nuit commencée pendant qu'il tardait à répondre restait active après
+  // sa réponse. Le récap du réveil est alors donné au modèle avec la réponse.
+  on('tool.call', { tool: 'AskUserQuestion' }, async ($, e, next) => {
+    const resultat = await next(e)
+    if (resultat.deny !== undefined || !reponseDeLUtilisateur(resultat)) return resultat
+    const recap = await reveiller($)
+
+    return recap === undefined ? resultat : { ...resultat, context: [...(resultat.context ?? []), recap] }
+    // Une panne ici ne touche jamais la réponse : après next, le rappeler rend ce que la question a donné.
+  }).catch(($, e, next) => next(e))
+
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'nuit',
@@ -221,13 +255,13 @@ export const register: Register = on => {
   })
 
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
-    const texte = await refusGarde($, 'Bash', e.command)
+    const texte = await refusGarde($, 'Bash', e.command, e.agentId)
 
     return texte === undefined ? next(e) : { deny: texte }
   })
 
   on('tool.call', { tool: 'PowerShell' }, async ($, e, next) => {
-    const texte = await refusGarde($, 'PowerShell', e.command)
+    const texte = await refusGarde($, 'PowerShell', e.command, e.agentId)
 
     return texte === undefined ? next(e) : { deny: texte }
   })
@@ -237,12 +271,8 @@ export const register: Register = on => {
   // une commande /nuit gère la nuit elle-même.
   on('prompt.submit', async ($, e, next) => {
     if (!ORIGINES_UTILISATEUR.includes(e.origin.kind) || COMMANDE_NUIT.test(e.text)) return next(e)
-    const r = await appeler($, 'activite', {})
-    if (r.valeur.reveil !== true || typeof r.valeur.recap !== 'string' || r.valeur.recap === '') return next(e)
-    const recap = r.valeur.recap
-    $.ui.toast('Nuit terminée : le récap est dans le panneau Nuit (/nuit recap).')
-    await rafraichir($)
-    await $.ui.open({ id: PANNEAU, title: 'Nuit' })
+    const recap = await reveiller($)
+    if (recap === undefined) return next(e)
 
     return next({ ...e, context: [...(e.context ?? []), recap] })
   })

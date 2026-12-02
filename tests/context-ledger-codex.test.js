@@ -1245,7 +1245,7 @@ function copier(nom, transformer) {
   const lib = path.join(RUN, nom, 'scripts', 'lib');
   fs.mkdirSync(dir, { recursive: true });
   fs.mkdirSync(lib, { recursive: true });
-  for (const f of ['context-ledger-core.js', 'config.js', 'commande-git.js']) fs.copyFileSync(path.join(scripts, 'lib', f), path.join(lib, f));
+  for (const f of ['context-ledger-core.js', 'config.js', 'commande-git.js', 'verrou-sur.js']) fs.copyFileSync(path.join(scripts, 'lib', f), path.join(lib, f));
   const src = fs.readFileSync(path.join(scripts, 'codex', 'context-ledger.js'), 'utf8');
   const out = transformer(src);
   if (out === src && nom.startsWith('mutation')) throw new Error(`mutation ${nom} sans effet : ancre introuvable`);
